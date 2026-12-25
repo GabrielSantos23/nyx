@@ -101,7 +101,7 @@ export const AIProvidersSettings: React.FC = () => {
   const [hasStoredKey, setHasStoredKey] = useState<Record<string, boolean>>({});
   const [hasEnvGroqKey, setHasEnvGroqKey] = useState(false);
 
-  const [hasClaudeCode, setHasClaudeCode] = useState(false);
+  const [hasClaudePlan, setHasClaudePlan] = useState(false);
 
   const [defaultModel, setDefaultModel] = useState<string>("gemini");
 
@@ -128,7 +128,7 @@ export const AIProvidersSettings: React.FC = () => {
         }
 
         setHasEnvGroqKey(!!creds?.hasEnvGroqKey);
-        setHasClaudeCode(!!creds?.hasClaudeCode);
+        setHasClaudePlan(!!creds?.hasClaudePlan);
       } catch (e) {
         console.error("Failed to load settings:", e);
       }
@@ -257,7 +257,7 @@ export const AIProvidersSettings: React.FC = () => {
               ...(hasStoredKey.groq || hasEnvGroqKey
                 ? [{ id: "llama", name: "Groq GPT-OSS 120B" }]
                 : []),
-              ...(hasClaudeCode
+              ...(hasClaudePlan
                 ? [{ id: "claude-plan", name: "Claude (my plan)" }]
                 : []),
               ...(hasStoredKey.claude
@@ -284,8 +284,9 @@ export const AIProvidersSettings: React.FC = () => {
           Cloud Providers
         </h3>
         <p className="text-xs text-text-secondary mb-2">
-          Add API keys to unlock cloud AI models. "Claude (my plan)" needs no
-          key: it uses the Claude Code installed and signed in on this PC.
+          Add API keys to unlock cloud AI models.
+          {hasClaudePlan &&
+            ' "Claude (my plan)" needs no key: it uses the Claude Code installed and signed in on this PC.'}
         </p>
 
         <div className="space-y-4">

@@ -44,7 +44,7 @@ _The privacy-first AI assistant for meetings._
 
 ## Como funciona?
 
-- **IA Híbrida**: Escolha entre privacidade total com **Llama 3/Mistral** via Ollama ou modelos na nuvem com **Groq**, **Google Gemini** e **Claude** (chave em [platform.claude.com](https://platform.claude.com/settings/keys) ou, só para uso pessoal, o seu plano do Claude pelo Claude Code instalado no PC). Com um modelo local, perguntas, prints e notas nunca vão para a nuvem (para a transcrição também ficar no PC, escolha o Whisper local).
+- **IA Híbrida**: Escolha entre privacidade total com **Llama 3/Mistral** via Ollama ou modelos na nuvem com **Groq**, **Google Gemini** e **Claude** (chave em [platform.claude.com](https://platform.claude.com/settings/keys) ou, só para uso pessoal e rodando pelo código, o seu plano do Claude pelo Claude Code instalado no PC). Com um modelo local, perguntas, prints e notas nunca vão para a nuvem (para a transcrição também ficar no PC, escolha o Whisper local).
 - **Transcrição de Áudio em Rust e em tempo real** : Captura de áudio de alta performance via módulo nativo (`nyx-audio`) para garantir que o sistema não trave.
 - **Overlay UI**: Pressione um atalho e acesse a janela flutuante (`/overlay`) instantaneamente sobre qualquer app.
 - **Arquitetura separada**: Backend Node.js isolado para gerenciar WebSockets e chaves de API, mantendo o processo do Electron leve e seguro.

@@ -4,8 +4,7 @@ import * as fs from "node:fs";
 import { googleCredentialsPath, stopBackend } from "./backend";
 import { chatFileManager, ChatFile, ChatMessage } from "./db/ChatFileManager";
 import { intelligenceManager } from "./IntelligenceManager";
-import { findClaudeCode } from "./claudePlan";
-import { llmHelper, prepareSelectedModel } from "./llm";
+import { hasClaudePlan, llmHelper, prepareSelectedModel } from "./llm";
 import { LLMMessage, OLLAMA_URL } from "./LLMHelper";
 import { checkDeepgramKey } from "./audio/DeepgramSTT";
 import { deleteMode, getActiveMode, getModes, Mode, saveMode, setActiveMode } from "./modes";
@@ -450,7 +449,7 @@ export function registerHandlers() {
     hasGeminiKey: !!getSecret("geminiApiKey"),
     hasGroqKey: !!getSecret("groqApiKey"),
     hasClaudeKey: !!getSecret("claudeApiKey"),
-    hasClaudeCode: !!findClaudeCode(),
+    hasClaudePlan: hasClaudePlan(),
     hasEnvGroqKey: !!process.env.GROQ_API_KEY,
     selectedModel: readSettings().selectedModel ?? null,
   }));

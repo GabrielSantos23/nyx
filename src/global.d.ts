@@ -124,7 +124,7 @@ declare global {
         hasGeminiKey: boolean;
         hasGroqKey: boolean;
         hasClaudeKey: boolean;
-        hasClaudeCode: boolean;
+        hasClaudePlan: boolean;
         hasEnvGroqKey: boolean;
         selectedModel: string | null;
       }>;
