@@ -95,8 +95,8 @@ export const AboutSection: React.FC<AboutSectionProps> = () => {
                 Controlled Data Flow
               </h5>
               <p className="text-xs text-text-secondary mt-1 leading-relaxed">
-                Audio and text are transmitted only to processed endpoints
-                (Google Cloud, Groq) and are not stored permanently by Nyx's
+                Audio and text are transmitted only to the services
+                you choose (such as Groq, Google, Claude or Deepgram) and are not stored permanently by Nyx's
                 servers.
               </p>
             </div>
@@ -275,6 +275,7 @@ export const AboutSection: React.FC<AboutSectionProps> = () => {
             {[
               "Groq",
               "Google Gemini",
+              "Claude",
               "Google Speech-to-Text",
               "Electron",
               "React",

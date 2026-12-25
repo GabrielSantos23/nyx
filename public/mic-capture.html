@@ -6,80 +6,44 @@
   </head>
   <body>
     <script>
+      // Lives until the main process destroys this window, which also releases the mic.
       const { ipcRenderer } = require("electron");
 
-      let stream = null;
-      let audioContext = null;
-      let scriptProcessor = null;
-
-      async function startCapture() {
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              channelCount: 1,
-              sampleRate: 16000,
-              echoCancellation: true,
-              noiseSuppression: true,
-            },
-          });
-
-          audioContext = new AudioContext({ sampleRate: 16000 });
-          const source = audioContext.createMediaStreamSource(stream);
-
-          // Use ScriptProcessorNode to get raw PCM data
-          scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
-
-          scriptProcessor.onaudioprocess = (e) => {
-            const inputData = e.inputBuffer.getChannelData(0);
-
-            // Convert Float32 to Int16 (LINEAR16)
-            const buffer = new Int16Array(inputData.length);
-            for (let i = 0; i < inputData.length; i++) {
-              const s = Math.max(-1, Math.min(1, inputData[i]));
-              buffer[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-            }
-
-            ipcRenderer.send("mic-stt-audio", buffer.buffer);
-          };
-
-          source.connect(scriptProcessor);
-          scriptProcessor.connect(audioContext.destination);
-
-          console.log("[MicCapture] Microphone capture started");
-        } catch (err) {
-          console.error("[MicCapture] Failed to start microphone:", err);
-          ipcRenderer.send("mic-stt-error", err.message);
-        }
+      function openMic(deviceId) {
+        return navigator.mediaDevices.getUserMedia({
+          audio: {
+            deviceId: deviceId ? { exact: deviceId } : undefined,
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+          },
+        });
       }
 
-      function stopCapture() {
-        if (scriptProcessor) {
-          scriptProcessor.disconnect();
-          scriptProcessor = null;
-        }
-        if (audioContext) {
-          audioContext.close();
-          audioContext = null;
-        }
-        if (stream) {
-          stream.getTracks().forEach((track) => track.stop());
-          stream = null;
-        }
-        console.log("[MicCapture] Microphone capture stopped");
+      async function start() {
+        // Same key that Settings > Audio saves.
+        const preferred = localStorage.getItem("preferredInputDeviceId");
+        const stream = await openMic(preferred).catch((error) => {
+          // The chosen mic may be unplugged.
+          if (!preferred) throw error;
+          return openMic();
+        });
+        const context = new AudioContext({ sampleRate: 16000 });
+        const processor = context.createScriptProcessor(2048, 1, 1);
+        processor.onaudioprocess = (e) => {
+          const input = e.inputBuffer.getChannelData(0);
+          const pcm = new Int16Array(input.length);
+          for (let i = 0; i < input.length; i++) {
+            const s = Math.max(-1, Math.min(1, input[i]));
+            pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+          }
+          ipcRenderer.send("mic-audio", pcm.buffer);
+        };
+        context.createMediaStreamSource(stream).connect(processor);
+        processor.connect(context.destination);
       }
 
-      ipcRenderer.on("mic-stt-start", () => {
-        console.log("[MicCapture] Start command received");
-        startCapture();
-      });
-
-      ipcRenderer.on("mic-stt-stop", () => {
-        console.log("[MicCapture] Stop command received");
-        stopCapture();
-      });
-
-      // Signal ready
-      ipcRenderer.send("mic-stt-ready");
+      start().catch((error) => ipcRenderer.send("mic-error", error.message));
     </script>
   </body>
 </html>

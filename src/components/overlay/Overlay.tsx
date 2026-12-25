@@ -1,517 +1,462 @@
-import React, {
+import {
+  useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
-  useCallback,
 } from "react";
-import { ChatMessage } from "@/components/types";
-import { useElectron } from "../../hooks/useElectron";
-import TopPill from "@/components/overlay/TopPill";
-
-import { parseThinking } from "./utils";
+import { X } from "lucide-react";
+import { ChatFile, ChatMessage } from "@/components/types";
+import type { AskAction } from "../../../electron/prompts";
+import { parseThinking } from "../../../electron/parseThinking";
+import {
+  extractQuestions,
+  pendingSpeech,
+  Speaker,
+  TranscriptLine,
+} from "../../../electron/sessionText";
+import TopPill from "./TopPill";
 import ChatHistory from "./ChatHistory";
-import TranscriptionBar from "./TranscriptionBar";
-import OverlayControls from "./OverlayControls";
+import TranscriptPanel from "./TranscriptPanel";
+import OverlayControls, { Insights, QuickActions } from "./OverlayControls";
 import SettingsMenu from "./SettingsMenu";
 
-export default function Overlay() {
-  const electron = useElectron();
+interface Question {
+  content: string;
+  action?: AskAction;
+  imagePath?: string;
+  imageOptional?: boolean;
+}
 
+interface Notice {
+  text: string;
+  isError?: boolean;
+  chatId?: string;
+}
+
+const electron = window.electronAPI;
+
+// Speech arrives in pieces: a pause this long means the other person finished.
+const AUTO_ANSWER_PAUSE_MS = 1500;
+// Longer while a sentence is still open, in case its end never arrives.
+const OPEN_SENTENCE_MS = 5000;
+
+export default function Overlay() {
   const contentRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textInputRef = useRef<HTMLInputElement>(null);
-  const transcriptionRef = useRef<HTMLParagraphElement>(null);
   const settingsDropdownRef = useRef<HTMLDivElement>(null);
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
 
-  const [interim, setInterim] = useState("");
-  const [isExpanded, setIsExpanded] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [requestQueue, setRequestQueue] = useState<string[]>([]);
-  const [lastSentIndex, setLastSentIndex] = useState(0);
-  const sentInterimLengthRef = useRef(0);
+  const [isExpanded, setIsExpanded] = useState(true);
   const [isDetectable, setIsDetectable] = useState(true);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isTranscriptOpen, setIsTranscriptOpen] = useState(false);
+  const [isSmart, setIsSmart] = useState(
+    () => localStorage.getItem("nyx_smart_mode") === "true",
+  );
+  const [isAutoAnswer, setIsAutoAnswer] = useState(
+    () => localStorage.getItem("nyx_auto_answer") === "true",
+  );
+  // With the microphone alone, everyone in the room is on the same track.
+  const [otherSide, setOtherSide] = useState<Speaker>("them");
+  // The first line that auto answer has not replied to.
+  const answeredRef = useRef(0);
+  const [keybinds, setKeybinds] = useState<Record<string, string>>({});
+  const [notice, setNotice] = useState<Notice | null>(null);
 
-  const [currentChatId, setCurrentChatId] = useState<string | null>(null);
-  const currentChatIdRef = useRef<string | null>(null);
-  const prevMessagesLengthRef = useRef(0);
+  const [isListening, setIsListening] = useState(false);
+  const [startedAt, setStartedAt] = useState(0);
+  const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
+  const [interim, setInterim] = useState<Partial<Record<Speaker, string>>>({});
+  const [dismissed, setDismissed] = useState<string[]>([]);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [inputValue, setInputValue] = useState("");
-  const [isListening, setIsListening] = useState(false);
-  const [manualTranscript, setManualTranscript] = useState("");
-  const [screenshotPreview, setScreenshotPreview] = useState<{
-    path: string;
-    preview: string;
-  } | null>(null);
-  const [canUseScreenshot, setCanUseScreenshot] = useState(false);
-  const [showScreenshotWarning, setShowScreenshotWarning] = useState(false);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const [expandedThinking, setExpandedThinking] = useState<
     Record<number, boolean>
   >({});
+  const [inputValue, setInputValue] = useState("");
+  const [screenshot, setScreenshot] = useState<NyxScreenshot | null>(null);
 
-  useEffect(() => {
-    const loadInitialState = async () => {
-      const undetectable = await (window as any).electronAPI?.getUndetectable();
-      setIsDetectable(!undetectable);
-    };
-    loadInitialState();
+  const [queue, setQueue] = useState<Question[]>([]);
+  const [requestId, setRequestId] = useState<string | null>(null);
+  const requestIdRef = useRef<string | null>(null);
+  // True once the current chat's session has ended: the next start opens a new one.
+  const sessionEndedRef = useRef(false);
+  // The first line that is still sent as context after "New chat".
+  const [contextStart, setContextStart] = useState(0);
 
-    const unsubscribe = (window as any).electronAPI?.onUndetectableChanged?.(
-      (state: boolean) => {
-        setIsDetectable(!state);
-      },
-    );
+  const isProcessing = requestId !== null;
 
-    return () => {
-      if (typeof unsubscribe === "function") unsubscribe();
-    };
+  // ─── Questions ─────────────────────────────────────────────────────────────
+
+  const enqueue = useCallback((question: Question) => {
+    setNotice(null);
+    setIsExpanded(true);
+    setQueue((prev) => [...prev, question]);
   }, []);
 
-  const toggleDetectable = async () => {
-    const newState = !isDetectable;
-    setIsDetectable(newState);
-    await (window as any).electronAPI?.setUndetectable(!newState);
-  };
-
-  useEffect(() => {
-    currentChatIdRef.current = currentChatId;
-  }, [currentChatId]);
-
-  const checkCanUseScreenshot = useCallback(async () => {
-    const creds = await electron?.getStoredCredentials?.();
-    const hasUserKey =
-      creds?.hasGeminiKey ||
-      creds?.hasGroqKey ||
-      creds?.selectedModel?.startsWith("ollama-");
-    setCanUseScreenshot(!!hasUserKey);
-  }, [electron]);
-
-  useEffect(() => {
-    checkCanUseScreenshot();
-  }, [checkCanUseScreenshot]);
-
-  useEffect(() => {
-    const cleanup = electron?.onCredentialsChanged?.(() => {
-      checkCanUseScreenshot();
-    });
-    return () => {
-      if (typeof cleanup === "function") cleanup();
-    };
-  }, [electron, checkCanUseScreenshot]);
-
-  const updateDimensions = useCallback(() => {
-    if (!contentRef.current) return;
-    const rect = contentRef.current.getBoundingClientRect();
-    electron?.updateContentDimensions({
-      width: Math.ceil(rect.width),
-      height: Math.ceil(rect.height),
-    });
-  }, [electron]);
-
-  useEffect(() => {
-    if (messages.length > prevMessagesLengthRef.current) {
-      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-    prevMessagesLengthRef.current = messages.length;
-  }, [messages]);
-
-  useLayoutEffect(() => {
-    if (!contentRef.current) return;
-    let rafId: number;
-    const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(updateDimensions);
-    });
-
-    observer.observe(contentRef.current);
-    return () => {
-      cancelAnimationFrame(rafId);
-      observer.disconnect();
-    };
-  }, [updateDimensions]);
-
-  useEffect(() => {
-    const timer = setTimeout(updateDimensions, 50);
-    return () => clearTimeout(timer);
-  }, [isExpanded, updateDimensions, manualTranscript, interim, isSettingsOpen]);
-
-  useEffect(() => {
-    if (!isSettingsOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      if (
-        settingsDropdownRef.current &&
-        !settingsDropdownRef.current.contains(e.target as Node) &&
-        settingsButtonRef.current &&
-        !settingsButtonRef.current.contains(e.target as Node)
-      ) {
-        setIsSettingsOpen(false);
-      }
-    };
-    const handleWindowBlur = () => setIsSettingsOpen(false);
-
-    document.addEventListener("mousedown", handleClickOutside);
-    window.addEventListener("blur", handleWindowBlur);
-    return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
-      window.removeEventListener("blur", handleWindowBlur);
-    };
-  }, [isSettingsOpen]);
-
-  useEffect(() => {
-    if (!isProcessing && requestQueue.length > 0) {
-      const nextMessage = requestQueue[0];
-      setRequestQueue((prev) => prev.slice(1));
-      const screenshotPath = (window as any).__screenshotPath;
-      (window as any).__screenshotPath = undefined;
-      handleProcessMessage(nextMessage, screenshotPath);
-    }
-  }, [isProcessing, requestQueue]);
-
-  useEffect(() => {
-    const handler = (data: any) => {
-      if (data.type === "transcription") {
-        const newText = data.text;
-        setInterim("");
-        setManualTranscript((prev) => (prev ? prev + " " + newText : newText));
-        const consumed = Math.min(newText.length, sentInterimLengthRef.current);
-        setLastSentIndex((prev) => prev + consumed);
-        sentInterimLengthRef.current = 0;
-        if (!isExpanded) setIsExpanded(true);
-      } else if (data.type === "interim") {
-        setInterim(data.text || "");
-        if (!isExpanded) setIsExpanded(true);
-      } else if (data.type === "ai_processing") {
-        setIsProcessing(true);
-      } else if (data.type === "ai_response") {
-        setInterim("");
-        setIsProcessing(false);
-      } else if (data.type === "load_chat") {
-        if (data.chat) {
-          electron?.abortAIStream?.();
-          setIsProcessing(false);
-          setCurrentChatId(data.chat.id);
-          setMessages(data.chat.messages || []);
-          setIsExpanded(true);
-        }
-      } else if (data.type === "chat_deleted") {
-        if (currentChatId === data.chatId) {
-          setCurrentChatId(null);
-          setMessages([]);
-          setInputValue("");
-          setInterim("");
-        }
-      } else if (data.type === "meeting_started") {
-        setIsListening(true);
-        setManualTranscript("");
-        setInterim("");
-        setLastSentIndex(0);
-        sentInterimLengthRef.current = 0;
-      } else if (data.type === "meeting_stopped") {
-        setIsListening(false);
-      }
-    };
-    const cleanup = electron?.onAssistUpdate?.(handler);
-    return () => {
-      if (typeof cleanup === "function") cleanup();
-    };
-  }, [electron, isExpanded, currentChatId]);
-
-  useEffect(() => {
-    if (transcriptionRef.current) {
-      transcriptionRef.current.scrollLeft =
-        transcriptionRef.current.scrollWidth;
-    }
-  }, [manualTranscript, interim]);
-
-  useEffect(() => {
-    electron?.showOverlay();
-  }, [electron]);
-
-  useEffect(() => {
-    const handleKeybind = (data: { action: string }) => {
-      if (data.action === "reset") {
-        handleNewChat();
-      } else if (data.action === "process") {
-        if (inputValue.trim()) handleManualSubmit();
-      }
-    };
-    const cleanup = electron?.onKeybindAction?.(handleKeybind);
-    return () => {
-      if (typeof cleanup === "function") cleanup();
-    };
-  }, [electron, inputValue, messages]);
-
-  useEffect(() => {
-    const cleanup = electron?.onScreenshotCaptured?.((data) => {
-      if (!canUseScreenshot) {
-        setShowScreenshotWarning(true);
-        setTimeout(() => setShowScreenshotWarning(false), 3000);
-        return;
-      }
-      setScreenshotPreview(data);
-      setIsExpanded(true);
-    });
-    return () => {
-      if (typeof cleanup === "function") cleanup();
-    };
-  }, [electron, canUseScreenshot]);
-
-  const handleNewChat = () => {
-    electron?.abortAIStream?.();
-    setCurrentChatId(null);
-    setMessages([]);
-    setInputValue("");
-    setInterim("");
-    setManualTranscript("");
-    setLastSentIndex(0);
-    setRequestQueue([]);
-    setScreenshotPreview(null);
-    sentInterimLengthRef.current = 0;
-    setIsProcessing(false);
-  };
-
-  useEffect(() => {
-    const cleanups: (() => void)[] = [];
-    cleanups.push(
-      electron?.onStreamToken((token) => {
-        setMessages((prev) => {
-          const lastMsg = prev[prev.length - 1];
-          if (lastMsg && lastMsg.isStreaming && lastMsg.role === "assistant") {
-            const currentRaw = lastMsg.rawContent ?? lastMsg.content ?? "";
-            const newRaw = currentRaw + token;
-            const { thinking, content } = parseThinking(newRaw);
-            const updated = [...prev];
-
-            if (thinking && !lastMsg.thinking) {
-              setTimeout(() => {
-                setExpandedThinking((p) => ({
-                  ...p,
-                  [Object.keys(p).length]: true,
-                }));
-              }, 0);
-            }
-
-            updated[prev.length - 1] = {
-              ...lastMsg,
-              rawContent: newRaw,
-              content,
-              thinking,
-            };
-            return updated;
-          }
-          return prev;
-        });
-      }) || (() => {}),
-    );
-
-    cleanups.push(
-      electron?.onStreamDone(() => {
-        setIsProcessing(false);
-        setMessages((prev) => {
-          const lastMsg = prev[prev.length - 1];
-          if (lastMsg && lastMsg.isStreaming) {
-            const updatedMsg = { ...lastMsg, isStreaming: false };
-            const updated = [...prev];
-            updated[prev.length - 1] = updatedMsg;
-
-            const chatId = currentChatIdRef.current;
-            if (chatId && updatedMsg.content) {
-              electron?.appendChatMessage(chatId, {
-                role: "assistant",
-                content: updatedMsg.content,
-                timestamp: updatedMsg.timestamp,
-                thinking: updatedMsg.thinking,
-              });
-            }
-            return updated;
-          }
-          return prev;
-        });
-      }) || (() => {}),
-    );
-
-    cleanups.push(
-      electron?.onStreamError((error) => {
-        setIsProcessing(false);
-        setMessages((prev) => {
-          const lastMsg = prev[prev.length - 1];
-          if (lastMsg && lastMsg.isStreaming) {
-            const updated = [...prev];
-            updated[prev.length - 1] = {
-              ...lastMsg,
-              isStreaming: false,
-              content: lastMsg.content + `\n\n[Error: ${error}]`,
-            };
-            return updated;
-          }
-          return [
-            ...prev,
-            {
-              role: "assistant",
-              content: `❌ Error: ${error}`,
-              timestamp: Date.now(),
-            },
-          ];
-        });
-      }) || (() => {}),
-    );
-
-    return () => cleanups.forEach((fn) => fn());
-  }, [electron]);
-
-  const handleProcessMessage = async (
-    content: string,
-    screenshotPath?: string,
-  ) => {
-    if (!content) return;
-    const userMessage: ChatMessage = {
-      role: "user",
-      content,
-      timestamp: Date.now(),
-      images: screenshotPath ? [screenshotPath] : undefined,
-    };
-    const newMessages = [...messages, userMessage];
-    setMessages((prev) => [...prev, userMessage]);
-    setIsProcessing(true);
-    setIsExpanded(true);
-    let chatId = currentChatId;
-
-    try {
-      if (!chatId) {
-        const result = await electron?.createChatFile(userMessage);
-        if (result?.id) {
-          chatId = result.id;
-          setCurrentChatId(chatId);
-        }
-      } else {
-        await electron?.appendChatMessage(chatId, userMessage);
-      }
-      const chatHistory = newMessages.map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
-
+  const ask = useCallback(
+    async (question: Question) => {
+      const id = crypto.randomUUID();
+      requestIdRef.current = id;
+      setRequestId(id);
+      const history = messagesRef.current
+        .filter((m) => m.content && !m.isError)
+        .map((m) => ({ role: m.role, content: m.content }));
+      const timestamp = Date.now();
       setMessages((prev) => [
         ...prev,
         {
-          role: "assistant",
-          content: "",
-          timestamp: Date.now(),
-          isStreaming: true,
+          role: "user",
+          content: question.content,
+          timestamp,
+          images: question.imagePath ? [question.imagePath] : undefined,
         },
+        { role: "assistant", content: "", timestamp, isStreaming: true },
       ]);
 
-      if (screenshotPath) {
-        await electron?.analyzeImageStream(
-          content,
-          screenshotPath,
-          chatHistory,
-        );
-      } else {
-        await electron?.streamAI(content, chatHistory);
-      }
-    } catch (e) {
-      console.error("Failed to start AI stream", e);
-      setIsProcessing(false);
+      const result = await electron.ask({
+        id,
+        ...question,
+        smart: isSmart,
+        history,
+      });
+      // A reset or another chat took over while this one was running.
+      if (requestIdRef.current !== id) return;
+      requestIdRef.current = null;
+      setRequestId(null);
       setMessages((prev) => {
         const last = prev[prev.length - 1];
-        if (last && last.isStreaming && !last.content) return prev.slice(0, -1);
-        return prev;
+        const done = { ...last, isStreaming: false, modelUsed: result.modelUsed };
+        if (!result.success) {
+          done.isError = true;
+          done.content = [last.content, `Error: ${result.error}`]
+            .filter(Boolean)
+            .join("\n\n");
+        }
+        // Stopped before the first word.
+        return done.content
+          ? [...prev.slice(0, -1), done]
+          : prev.slice(0, -1);
       });
-    }
-  };
+    },
+    [isSmart],
+  );
 
-  const handleManualSubmit = async () => {
+  useEffect(() => {
+    if (requestId || queue.length === 0) return;
+    setQueue((prev) => prev.slice(1));
+    void ask(queue[0]);
+  }, [requestId, queue, ask]);
+
+  useEffect(
+    () =>
+      electron.onStreamToken(({ id, chunk }) => {
+        if (id !== requestIdRef.current) return;
+        setMessages((prev) => {
+          const last = prev[prev.length - 1];
+          if (!last?.isStreaming) return prev;
+          const rawContent = (last.rawContent ?? "") + chunk;
+          return [
+            ...prev.slice(0, -1),
+            { ...last, rawContent, ...parseThinking(rawContent) },
+          ];
+        });
+      }),
+    [],
+  );
+
+  const resetChat = useCallback((next: ChatMessage[] = []) => {
+    void electron.abortAI();
+    requestIdRef.current = null;
+    setRequestId(null);
+    setQueue([]);
+    setMessages(next);
+    setExpandedThinking({});
+    setInputValue("");
+    setScreenshot(null);
+    setNotice(null);
+  }, []);
+
+  const handleNewChat = useCallback(() => {
+    resetChat();
+    void electron.clearContext();
+    if (isListening) {
+      setContextStart(transcript.length);
+    } else {
+      setTranscript([]);
+      setContextStart(0);
+      sessionEndedRef.current = false;
+    }
+  }, [isListening, transcript.length, resetChat]);
+
+  const handleSubmit = useCallback(() => {
     const content = inputValue.trim();
-    if (!content) return;
+    if (!content && !screenshot) return;
+    enqueue({
+      content: content || "What is on my screen?",
+      imagePath: screenshot?.path,
+    });
     setInputValue("");
-    setInterim("");
-    const screenshotPath = screenshotPreview?.path;
-    setScreenshotPreview(null);
-    setRequestQueue((prev) => [...prev, content]);
-    if (screenshotPath) (window as any).__screenshotPath = screenshotPath;
-  };
+    setScreenshot(null);
+  }, [inputValue, screenshot, enqueue]);
 
-  const handleAnswerNow = () => {
-    const deltaManual = manualTranscript.slice(lastSentIndex);
-    const deltaInterim = interim.slice(
-      Math.min(interim.length, sentInterimLengthRef.current),
-    );
-    const typed = inputValue.trim();
-    let messageToSend = "";
-
-    if (typed) {
-      messageToSend += typed + " ";
-      setInputValue("");
+  /** Ctrl+Enter: send what is typed, or read the screen and the conversation. */
+  const handleAssist = useCallback(async () => {
+    if (inputValue.trim() || screenshot) return handleSubmit();
+    if (requestIdRef.current) return;
+    const shot = await electron.takeScreenshot();
+    const hasContext = transcript.length > contextStart;
+    if (!shot.path && !hasContext) {
+      setNotice({ text: shot.error ?? "Could not read the screen", isError: true });
+      return;
     }
-    if (deltaManual.trim()) {
-      messageToSend += deltaManual + " ";
-      setLastSentIndex(manualTranscript.length);
+    enqueue({
+      content: "Help me with this",
+      action: "assist",
+      imagePath: shot.path,
+      imageOptional: hasContext,
+    });
+  }, [inputValue, screenshot, handleSubmit, enqueue, transcript.length, contextStart]);
+
+  const handleQuickAction = (action: AskAction, label: string) => {
+    if (transcript.length <= contextStart && messages.length === 0 && !screenshot) {
+      setNotice({
+        text: isListening
+          ? "Nothing was said yet. Try again in a moment."
+          : "Start a session first, so Nyx has a conversation to work with.",
+      });
+      return;
     }
-    if (deltaInterim.trim()) {
-      messageToSend += deltaInterim;
-      sentInterimLengthRef.current = interim.length;
+    enqueue({ content: label, action, imagePath: screenshot?.path });
+    setScreenshot(null);
+  };
+
+  const questions = useMemo(
+    () =>
+      isListening && !isAutoAnswer
+        ? extractQuestions(transcript.slice(contextStart), 5)
+            .filter((q) => !dismissed.includes(q))
+            .slice(0, 3)
+        : [],
+    [isListening, isAutoAnswer, transcript, contextStart, dismissed],
+  );
+
+  // While an answer is being written, new speech waits and is answered together.
+  useEffect(() => {
+    if (!isAutoAnswer || !isListening || isProcessing || queue.length) return;
+    const timer = setTimeout(() => {
+      const { text, next } = pendingSpeech(transcript, answeredRef.current, otherSide);
+      if (!text) return;
+      answeredRef.current = next;
+      enqueue({ content: text, action: "reply" });
+    }, interim[otherSide] ? OPEN_SENTENCE_MS : AUTO_ANSWER_PAUSE_MS);
+    return () => clearTimeout(timer);
+  }, [
+    isAutoAnswer,
+    isListening,
+    isProcessing,
+    queue.length,
+    transcript,
+    interim[otherSide],
+    otherSide,
+    enqueue,
+  ]);
+
+  useEffect(() => {
+    if (!isListening) return;
+    electron.getSTTProvider().then((p) => setOtherSide(p === "web" ? "me" : "them"));
+  }, [isListening]);
+
+  // ─── Session ───────────────────────────────────────────────────────────────
+
+  const toggleListening = async () => {
+    if (isListening) {
+      await electron.stopMeeting();
+      return;
     }
-
-    if (messageToSend.trim()) {
-      setRequestQueue((prev) => [...prev, messageToSend]);
-    } else if (!isListening) {
-      electron?.startMeeting();
-    }
+    const result = await electron.startMeeting(!sessionEndedRef.current);
+    if (!result.success) setNotice({ text: result.error!, isError: true });
   };
 
-  const handleWhatToSay = () => {
-    setInputValue("");
-    setRequestQueue((prev) => [
-      ...prev,
-      "What should I say in response to the conversation so far?",
-    ]);
-  };
+  useEffect(
+    () =>
+      electron.onAssistUpdate((data) => {
+        switch (data.type) {
+          case "transcription":
+            setTranscript(data.transcript);
+            setInterim((prev) => ({ ...prev, [data.speaker]: "" }));
+            break;
+          case "interim":
+            setInterim((prev) => ({ ...prev, [data.speaker]: data.text }));
+            break;
+          case "meeting_started":
+            // A new session, not one being resumed.
+            if (!data.chatId) resetChat();
+            sessionEndedRef.current = false;
+            setIsListening(true);
+            setIsExpanded(true);
+            setStartedAt(data.startedAt);
+            setTranscript(data.transcript);
+            answeredRef.current = data.transcript.length;
+            setContextStart(0);
+            setDismissed([]);
+            setNotice(null);
+            break;
+          case "meeting_stopped":
+            setIsListening(false);
+            setInterim({});
+            sessionEndedRef.current = true;
+            setNotice((prev) =>
+              data.chatId
+                ? { text: "Session saved. Nyx is writing the notes.", chatId: data.chatId }
+                : prev?.isError
+                  ? prev
+                  : { text: "Session ended. Nothing was said, so nothing was saved." },
+            );
+            break;
+          case "chat_updated":
+            setNotice((prev) =>
+              prev?.chatId === data.chatId
+                ? { text: "Session saved.", chatId: data.chatId }
+                : prev,
+            );
+            break;
+          case "error":
+            setIsExpanded(true);
+            setNotice({ text: data.message, isError: true });
+            break;
+          case "load_chat": {
+            const chat: ChatFile = data.chat;
+            resetChat(chat.messages);
+            setTranscript(chat.transcript ?? []);
+            setContextStart(0);
+            setIsExpanded(true);
+            sessionEndedRef.current = false;
+            break;
+          }
+          case "chat_deleted":
+            electron.getSessionState().then((state) => {
+              if (!state.chatId) {
+                resetChat();
+                setTranscript([]);
+                setContextStart(0);
+              }
+            });
+            break;
+        }
+      }),
+    [resetChat],
+  );
 
-  const handleFollowUp = (type: string) => {
-    setInputValue("");
-    setRequestQueue((prev) => [
-      ...prev,
-      `Please help me ${type} your last response`,
-    ]);
-  };
+  useEffect(() => {
+    electron.getUndetectable().then((state) => setIsDetectable(!state));
+    electron.getSessionState().then((state) => {
+      setIsListening(state.isListening);
+      setStartedAt(state.startedAt);
+      setTranscript(state.transcript);
+      void electron.overlayReady();
+    });
+    return electron.onUndetectableChanged((state) => setIsDetectable(!state));
+  }, []);
 
-  const handleRecap = () => {
-    setInputValue("");
-    setRequestQueue((prev) => [
-      ...prev,
-      "Can you recap the conversation so far?",
-    ]);
-  };
+  useEffect(() => {
+    const load = () => void electron.getKeybinds().then(setKeybinds);
+    load();
+    window.addEventListener("focus", load);
+    return () => window.removeEventListener("focus", load);
+  }, []);
 
-  const handleFollowUpQuestions = () => {
-    setInputValue("");
-    setRequestQueue((prev) => [
-      ...prev,
-      "What follow-up questions should I ask?",
-    ]);
-  };
+  useEffect(
+    () =>
+      electron.onKeybindAction(({ action }) => {
+        if (action === "reset") handleNewChat();
+        else if (action === "assist") void handleAssist();
+      }),
+    [handleNewChat, handleAssist],
+  );
+
+  useEffect(
+    () =>
+      electron.onScreenshotCaptured((data) => {
+        setScreenshot(data);
+        setIsExpanded(true);
+        textInputRef.current?.focus();
+      }),
+    [],
+  );
+
+  // ─── Window ────────────────────────────────────────────────────────────────
+
+  useLayoutEffect(() => {
+    const element = contentRef.current;
+    if (!element) return;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const { width, height } = element.getBoundingClientRect();
+        void electron.updateContentDimensions({
+          width: Math.ceil(width),
+          height: Math.ceil(height),
+        });
+      });
+    });
+    observer.observe(element);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, []);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ block: "end" });
+  }, [messages]);
+
+  useEffect(() => {
+    if (!isSettingsOpen) return;
+    const close = () => setIsSettingsOpen(false);
+    const handleClickOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        !settingsDropdownRef.current?.contains(target) &&
+        !settingsButtonRef.current?.contains(target)
+      ) {
+        close();
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    window.addEventListener("blur", close);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      window.removeEventListener("blur", close);
+    };
+  }, [isSettingsOpen]);
 
   return (
-    <div ref={contentRef} className="flex flex-col gap-2">
+    <div ref={contentRef} className="relative w-[600px] flex flex-col gap-2 pb-2">
       <TopPill
         expanded={isExpanded}
         onToggle={() => setIsExpanded(!isExpanded)}
         isListening={isListening}
+        startedAt={startedAt}
+        onToggleListening={toggleListening}
       />
 
-      <div
-        className={`
-          relative w-[600px] max-w-full bg-[#1E1E1E]/95 backdrop-blur-2xl
-          border border-white/10 shadow-2xl shadow-black/40 rounded-[24px] 
-          overflow-visible flex flex-col transition-all duration-200
-          ${isExpanded ? "opacity-100" : "opacity-0 h-0 pointer-events-none"}
-        `}
-      >
-        <div className="rounded-[24px] overflow-hidden bg-[#1E1E1E]/95">
+      {isExpanded && (
+        <div className="rounded-[24px] overflow-hidden bg-[#1E1E1E]/95 backdrop-blur-2xl border border-white/10">
+          {isTranscriptOpen && (
+            <TranscriptPanel
+              lines={transcript}
+              interim={interim}
+              isListening={isListening}
+            />
+          )}
+
           <ChatHistory
             messages={messages}
             isProcessing={isProcessing}
@@ -521,41 +466,82 @@ export default function Overlay() {
             messagesEndRef={messagesEndRef}
           />
 
-          <TranscriptionBar
-            manualTranscript={manualTranscript}
-            interim={interim}
-            lastSentIndex={lastSentIndex}
-            transcriptionRef={transcriptionRef}
+          {notice && (
+            <div
+              role={notice.isError ? "alert" : "status"}
+              className={`mx-3 mt-3 pl-3 pr-1 py-1 rounded-lg flex items-center gap-2 text-[12px] ${
+                notice.isError
+                  ? "bg-red-500/10 text-red-200"
+                  : "bg-white/5 text-slate-200"
+              }`}
+            >
+              <span className="flex-1">{notice.text}</span>
+              {notice.chatId && (
+                <button
+                  onClick={() => electron.openInLauncher({ chatId: notice.chatId })}
+                  className="px-2 py-1 font-medium text-blue-300 hover:text-blue-200"
+                >
+                  Open notes
+                </button>
+              )}
+              <button
+                onClick={() => setNotice(null)}
+                aria-label="Dismiss"
+                className="p-2 text-slate-400 hover:text-white"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+
+          <Insights
+            questions={questions}
+            onPick={(question) => {
+              setDismissed((prev) => [...prev, question]);
+              enqueue({ content: question, action: "answer" });
+            }}
           />
+          <QuickActions onAction={handleQuickAction} />
 
           <OverlayControls
             inputValue={inputValue}
             setInputValue={setInputValue}
-            handleManualSubmit={handleManualSubmit}
+            onSubmit={handleSubmit}
+            onStop={() => electron.abortAI()}
+            isProcessing={isProcessing}
             textInputRef={textInputRef}
             settingsButtonRef={settingsButtonRef}
             isSettingsOpen={isSettingsOpen}
             setIsSettingsOpen={setIsSettingsOpen}
-            screenshotPreview={screenshotPreview}
-            setScreenshotPreview={setScreenshotPreview}
-            handleNewChat={handleNewChat}
-            showScreenshotWarning={showScreenshotWarning}
-            handleWhatToSay={handleWhatToSay}
-            handleFollowUp={handleFollowUp}
-            handleRecap={handleRecap}
-            handleFollowUpQuestions={handleFollowUpQuestions}
-            handleAnswerNow={handleAnswerNow}
-            isListening={isListening}
+            screenshot={screenshot}
+            onScreenshot={setScreenshot}
+            onNewChat={handleNewChat}
+            isTranscriptOpen={isTranscriptOpen}
+            setIsTranscriptOpen={setIsTranscriptOpen}
+            isSmart={isSmart}
+            setIsSmart={(value) => {
+              setIsSmart(value);
+              localStorage.setItem("nyx_smart_mode", String(value));
+            }}
+            isAutoAnswer={isAutoAnswer}
+            setIsAutoAnswer={(value) => {
+              answeredRef.current = transcript.length;
+              setIsAutoAnswer(value);
+              localStorage.setItem("nyx_auto_answer", String(value));
+            }}
+            keybinds={keybinds}
           />
         </div>
-      </div>
+      )}
 
       <SettingsMenu
         isSettingsOpen={isSettingsOpen}
         settingsDropdownRef={settingsDropdownRef}
         isDetectable={isDetectable}
-        toggleDetectable={toggleDetectable}
+        toggleDetectable={() => electron.setUndetectable(isDetectable)}
         setIsSettingsOpen={setIsSettingsOpen}
+        keybinds={keybinds}
+        openUp={messages.length > 0}
       />
 
       <style>{`

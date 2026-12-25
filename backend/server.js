@@ -8,40 +8,16 @@ const { WebSocketServer } = require2("ws");
 
 const WS_OPEN = 1;
 
-const os = require("os");
-
 function findCredentials() {
-  const locations = [];
+  // 1. User-provided credentials (from Settings UI); the app passes the path
+  const saved = process.env.NYX_GOOGLE_CREDENTIALS;
+  if (saved && fs.existsSync(saved)) return saved;
 
-  // 1. User-provided credentials (from Settings UI)
-  const platform = process.platform;
-  let userDataDir;
-  if (platform === "win32") {
-    userDataDir = path.join(process.env.APPDATA || "", "nyx");
-  } else if (platform === "darwin") {
-    userDataDir = path.join(
-      os.homedir(),
-      "Library",
-      "Application Support",
-      "nyx",
-    );
-  } else {
-    userDataDir = path.join(os.homedir(), ".config", "nyx");
-  }
-  locations.push(path.join(userDataDir, "google-cloud-credentials.json"));
-
-  // 2. Dev credentials (bundled in backend folder)
-  locations.push(
-    path.join(__dirname, "gen-lang-client-0576003659-31dbf58404ac.json"),
-  );
-
-  for (const loc of locations) {
-    if (fs.existsSync(loc)) {
-      console.log("[Backend] Found credentials at:", loc);
-      return loc;
-    }
-  }
-  return null;
+  // 2. Dev credentials (gen-lang-client-*.json in the backend folder)
+  const dev = fs
+    .readdirSync(__dirname)
+    .find((name) => /^gen-lang-client-.*\.json$/.test(name));
+  return dev ? path.join(__dirname, dev) : null;
 }
 
 const CREDENTIALS_PATH = findCredentials();
@@ -69,7 +45,8 @@ try {
   speech = null;
 }
 
-const PORT = process.env.BACKEND_PORT || 3001;
+// 0 = any free port. A fixed one clashes with other dev servers.
+const PORT = process.env.BACKEND_PORT || 0;
 
 const httpServer = http.createServer((req, res) => {
   if (req.url === "/health") {
@@ -81,7 +58,11 @@ const httpServer = http.createServer((req, res) => {
   res.end("Not found");
 });
 
-const wss = new WebSocketServer({ server: httpServer });
+const wss = new WebSocketServer({
+  server: httpServer,
+  // Browsers always send Origin: this keeps web pages from using the user's Google account.
+  verifyClient: ({ req }) => !req.headers.origin,
+});
 
 wss.on("connection", (ws) => {
   console.log("[Backend] New Electron client connected");
@@ -91,7 +72,30 @@ wss.on("connection", (ws) => {
   let language = "en-US";
   let isActive = true;
   let restartCount = 0;
+  let restartTimer = null;
+  let streamStartedAt = 0;
   const MAX_RESTARTS = 5;
+  // Google closes every stream after 5 minutes. That is normal, only quick failures count.
+  const HEALTHY_STREAM_MS = 10000;
+
+  function scheduleRestart() {
+    recognizeStream = null;
+    if (sttClient) {
+      sttClient.close().catch(() => {});
+      sttClient = null;
+    }
+    if (!isActive || restartTimer) return false;
+    const healthy = Date.now() - streamStartedAt > HEALTHY_STREAM_MS;
+    restartCount = healthy ? 0 : restartCount + 1;
+    restartTimer = setTimeout(
+      () => {
+        restartTimer = null;
+        createStream();
+      },
+      healthy ? 50 : 1500,
+    );
+    return healthy;
+  }
 
   function startSTTStream(lang) {
     if (!isActive) return;
@@ -104,6 +108,7 @@ wss.on("connection", (ws) => {
         ws.send(
           JSON.stringify({
             type: "error",
+            fatal: true,
             message:
               "Google Cloud credentials not configured. Please add credentials in Settings > Audio.",
           }),
@@ -126,7 +131,8 @@ wss.on("connection", (ws) => {
         ws.send(
           JSON.stringify({
             type: "error",
-            message: "Max STT restarts reached",
+            fatal: true,
+            message: "Speech recognition keeps failing. Check your Google Cloud credentials.",
           }),
         );
       }
@@ -134,10 +140,11 @@ wss.on("connection", (ws) => {
     }
 
     try {
+      streamStartedAt = Date.now();
       sttClient = new speech.SpeechClient();
       console.log("[Backend] SpeechClient created OK");
 
-      recognizeStream = sttClient
+      const stream = sttClient
         .streamingRecognize({
           config: {
             encoding: "LINEAR16",
@@ -154,13 +161,11 @@ wss.on("connection", (ws) => {
             err.message,
             err.code || "",
           );
-          recognizeStream = null;
-          if (!isActive) return;
-          if (ws.readyState === WS_OPEN) {
+          if (!isActive || recognizeStream !== stream) return;
+          const healthy = scheduleRestart();
+          if (!healthy && ws.readyState === WS_OPEN) {
             ws.send(JSON.stringify({ type: "error", message: err.message }));
           }
-          restartCount++;
-          setTimeout(() => createStream(), 1500);
         })
         .on("data", (data) => {
           if (data.results[0]?.alternatives[0]) {
@@ -176,11 +181,9 @@ wss.on("connection", (ws) => {
         })
         .on("end", () => {
           console.log("[Backend] STT stream ended naturally");
-          recognizeStream = null;
-          if (!isActive) return;
-          restartCount++;
-          setTimeout(() => createStream(), 500);
+          if (isActive && recognizeStream === stream) scheduleRestart();
         });
+      recognizeStream = stream;
 
       if (ws.readyState === WS_OPEN) {
         ws.send(JSON.stringify({ type: "started", language }));
@@ -196,6 +199,8 @@ wss.on("connection", (ws) => {
 
   function stopSTTStream() {
     isActive = false;
+    clearTimeout(restartTimer);
+    restartTimer = null;
     if (recognizeStream) {
       try {
         recognizeStream.end();
@@ -206,7 +211,7 @@ wss.on("connection", (ws) => {
     }
     if (sttClient) {
       try {
-        sttClient.close();
+        sttClient.close().catch(() => {});
       } catch (e) {}
       sttClient = null;
     }
@@ -263,7 +268,9 @@ wss.on("connection", (ws) => {
 });
 
 httpServer.listen(PORT, "127.0.0.1", () => {
-  console.log(`[Backend] ✅ Nyx backend running on ws://127.0.0.1:${PORT}`);
+  const { port } = httpServer.address();
+  console.log(`[Backend] ✅ Nyx backend running on ws://127.0.0.1:${port}`);
+  process.send?.({ port });
   if (CREDENTIALS_PATH) {
     console.log(
       `[Backend] 🔐 Using credentials: ${path.basename(CREDENTIALS_PATH)}`,
@@ -288,3 +295,6 @@ process.on("SIGINT", () => {
   httpServer.close();
   process.exit(0);
 });
+
+// Do not outlive the app if it crashes.
+process.on("disconnect", () => process.exit(0));

@@ -1,23 +1,62 @@
-import { BrowserWindow, screen, app } from "electron";
+import { BrowserWindow, screen, app, shell } from "electron";
 import path from "path";
 
 import { ThemeManager } from "./ThemeManager";
+import { readSettings, updateSettings } from "./store";
+
+const MARGIN = 12;
+const MOVE_STEP = 40;
+
+export function broadcast(channel: string, data?: unknown): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) continue;
+    // Waits while the overlay loads, so a session that fails right away still says why.
+    if (win === windowHelper.overlayWindow) windowHelper.sendToOverlay(channel, data);
+    else win.webContents.send(channel, data);
+  }
+}
 
 export class WindowHelper {
   public launcherWindow: BrowserWindow | null = null;
   public overlayWindow: BrowserWindow | null = null;
-  private isUndetectable: boolean = false;
-  private overlayPosition: { x: number; y: number } | null = null;
+  private isUndetectable = readSettings().undetectable ?? false;
+  private overlayReady = false;
+  private pendingOverlayMessages: Array<[string, unknown]> = [];
+  onOverlayVisibility: ((visible: boolean) => void) | null = null;
+
+  private loadPage(win: BrowserWindow, route: string): void {
+    const devServer = process.env.VITE_DEV_SERVER_URL;
+    if (devServer) win.loadURL(`${devServer}#${route}`);
+    else win.loadFile(path.join(__dirname, "../dist/index.html"), { hash: route });
+
+    // Links in AI answers open in the browser, never in a window with access to the app.
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:/.test(url)) void shell.openExternal(url);
+      return { action: "deny" };
+    });
+    win.webContents.on("will-navigate", (event) => event.preventDefault());
+  }
+
+  private webPreferences(): Electron.WebPreferences {
+    return {
+      preload: path.join(__dirname, "preload.js"),
+      sandbox: false,
+      contextIsolation: true,
+      nodeIntegration: false,
+      // The dev server page is http and still has to show local screenshots.
+      webSecurity: !process.env.VITE_DEV_SERVER_URL,
+    };
+  }
 
   public createLauncher(): BrowserWindow {
     const themeManager = ThemeManager.getInstance();
     const resolvedTheme = themeManager.getResolvedTheme();
 
-    this.launcherWindow = new BrowserWindow({
+    const win = new BrowserWindow({
       width: 1200,
       height: 800,
-      minWidth: 1200,
-      minHeight: 800,
+      minWidth: 900,
+      minHeight: 600,
       frame: false,
       titleBarStyle: "hidden",
       icon: path.join(process.env.VITE_PUBLIC || "", "app-icon.png"),
@@ -27,47 +66,45 @@ export class WindowHelper {
         symbolColor: resolvedTheme === "light" ? "#000000" : "#ffffff",
         height: 32,
       },
-      webPreferences: {
-        preload: path.join(__dirname, "preload.js"),
-        sandbox: false,
-        contextIsolation: true,
-        nodeIntegration: false,
-        webSecurity: false,
-      },
+      webPreferences: this.webPreferences(),
     });
+    this.launcherWindow = win;
+    win.on("closed", () => {
+      this.launcherWindow = null;
+    });
+    this.applyUndetectable();
+    this.loadPage(win, "/launcher");
 
-    const url = process.env.VITE_DEV_SERVER_URL
-      ? `${process.env.VITE_DEV_SERVER_URL}#/launcher`
-      : `file://${path.join(__dirname, "../dist/index.html")}#/launcher`;
+    if (process.env.VITE_DEV_SERVER_URL) win.webContents.openDevTools();
 
-    this.launcherWindow.loadURL(url);
+    return win;
+  }
 
-    if (
-      process.env.NODE_ENV === "development" ||
-      process.env.VITE_DEV_SERVER_URL
-    ) {
-      this.launcherWindow.webContents.openDevTools();
-    }
-
+  public showLauncher(): BrowserWindow {
+    if (!this.launcherWindow) return this.createLauncher();
+    if (this.launcherWindow.isMinimized()) this.launcherWindow.restore();
+    this.launcherWindow.show();
+    this.launcherWindow.focus();
     return this.launcherWindow;
   }
 
-  public toggleDevTools(window: "launcher" | "overlay" = "launcher"): void {
-    const targetWindow =
-      window === "launcher" ? this.launcherWindow : this.overlayWindow;
-    if (targetWindow && !targetWindow.isDestroyed()) {
-      if (targetWindow.webContents.isDevToolsOpened()) {
-        targetWindow.webContents.closeDevTools();
-      } else {
-        targetWindow.webContents.openDevTools();
-      }
-    }
+  /** Shows the launcher and sends it a message, waiting for the page if it was closed. */
+  public sendToLauncher(channel: string, data: unknown): void {
+    const existed = !!this.launcherWindow;
+    const win = this.showLauncher();
+    const send = () => win.webContents.send(channel, data);
+    if (existed && !win.webContents.isLoading()) send();
+    // The start-up animation runs before the launcher starts to listen.
+    else win.webContents.once("did-finish-load", () => setTimeout(send, 3500));
   }
 
   public createOverlay(): BrowserWindow {
-    this.overlayWindow = new BrowserWindow({
+    const { workArea } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const win = new BrowserWindow({
       width: 600,
-      height: 1,
+      height: 60,
+      x: Math.round(workArea.x + (workArea.width - 600) / 2),
+      y: workArea.y + MARGIN,
       frame: false,
       transparent: true,
       hasShadow: false,
@@ -75,172 +112,153 @@ export class WindowHelper {
       resizable: false,
       skipTaskbar: true,
       type: "toolbar",
-      webPreferences: {
-        preload: path.join(__dirname, "preload.js"),
-        sandbox: false,
-        contextIsolation: true,
-        nodeIntegration: false,
-        webSecurity: false,
-      },
+      webPreferences: this.webPreferences(),
     });
+    win.setAlwaysOnTop(true, "screen-saver");
+    this.overlayWindow = win;
+    this.overlayReady = false;
+    win.on("show", () => this.notifyOverlayVisibility(true));
+    win.on("hide", () => this.notifyOverlayVisibility(false));
+    win.on("closed", () => {
+      this.overlayWindow = null;
+      this.overlayReady = false;
+      this.notifyOverlayVisibility(false);
+    });
+    this.applyUndetectable();
+    this.loadPage(win, "/overlay");
+    this.notifyOverlayVisibility(true);
 
-    const url = process.env.VITE_DEV_SERVER_URL
-      ? `${process.env.VITE_DEV_SERVER_URL}#/overlay`
-      : `file://${path.join(__dirname, "../dist/index.html")}#/overlay`;
-    this.overlayWindow.loadURL(url);
+    return win;
+  }
 
-    return this.overlayWindow;
+  private notifyOverlayVisibility(visible: boolean): void {
+    this.launcherWindow?.webContents.send("overlay-visibility-changed", visible);
+    this.onOverlayVisibility?.(visible);
   }
 
   public setOverlayDimensions(width: number, height: number): void {
     if (!this.overlayWindow) return;
 
-    const display = screen.getPrimaryDisplay();
-    const { width: screenWidth, height: screenHeight } = display.workAreaSize;
+    const bounds = this.overlayWindow.getBounds();
+    const { workArea } = screen.getDisplayMatching(bounds);
+    const newHeight = Math.min(height, workArea.height - 2 * MARGIN);
+    const bottom = workArea.y + workArea.height - MARGIN;
 
-    const clampedWidth = Math.min(width, screenWidth - 20);
-    const clampedHeight = Math.min(height, screenHeight - 20);
-
-    this.overlayWindow.setContentSize(clampedWidth, clampedHeight);
+    this.overlayWindow.setBounds({
+      x: bounds.x,
+      // Growing must not push the input below the screen.
+      y: Math.max(workArea.y, Math.min(bounds.y, bottom - newHeight)),
+      width: Math.min(width, workArea.width - 2 * MARGIN),
+      height: newHeight,
+    });
   }
 
   public showOverlay(): void {
-    if (!this.overlayWindow) {
-      this.createOverlay();
-    } else {
-      this.overlayWindow.show();
-    }
-    if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
-      this.launcherWindow.webContents.send("overlay-visibility-changed", true);
-    }
+    if (!this.overlayWindow) this.createOverlay();
+    else if (!this.overlayWindow.isVisible()) this.overlayWindow.show();
   }
 
   public hideOverlay(): void {
-    if (this.overlayWindow) {
-      this.overlayWindow.hide();
-    }
-    if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
-      this.launcherWindow.webContents.send("overlay-visibility-changed", false);
-    }
+    this.overlayWindow?.hide();
   }
 
-  public toggleOverlay() {
-    if (!this.overlayWindow) {
-      this.createOverlay();
-    } else {
-      if (this.overlayWindow.isVisible()) {
-        this.overlayWindow.hide();
-        if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
-          this.launcherWindow.webContents.send(
-            "overlay-visibility-changed",
-            false,
-          );
-        }
-      } else {
-        this.overlayWindow.show();
-        if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
-          this.launcherWindow.webContents.send(
-            "overlay-visibility-changed",
-            true,
-          );
-        }
-      }
-    }
+  public toggleOverlay(): void {
+    if (this.isOverlayVisible()) this.hideOverlay();
+    else this.showOverlay();
   }
 
   public isOverlayVisible(): boolean {
-    return this.overlayWindow ? this.overlayWindow.isVisible() : false;
+    return this.overlayWindow?.isVisible() ?? false;
   }
 
-  public sendToOverlay(channel: string, data: any): void {
-    if (this.overlayWindow) {
-      this.overlayWindow.webContents.send(channel, data);
-    }
+  public sendToOverlay(channel: string, data: unknown): void {
+    if (!this.overlayWindow) return;
+    if (this.overlayReady) this.overlayWindow.webContents.send(channel, data);
+    else this.pendingOverlayMessages.push([channel, data]);
+  }
+
+  /** The overlay calls this once it listens to events. */
+  public markOverlayReady(): void {
+    this.overlayReady = true;
+    const pending = this.pendingOverlayMessages;
+    this.pendingOverlayMessages = [];
+    for (const [channel, data] of pending) this.sendToOverlay(channel, data);
   }
 
   public setTitleBarOverlay(options: {
     color?: string;
     symbolColor?: string;
   }): void {
-    if (this.launcherWindow) {
-      this.launcherWindow.setTitleBarOverlay(options);
-    }
+    this.launcherWindow?.setTitleBarOverlay(options);
   }
 
-  public setContentProtection(enable: boolean): void {
-    if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
-      this.launcherWindow.setContentProtection(enable);
+  private applyUndetectable(): void {
+    this.launcherWindow?.setContentProtection(this.isUndetectable);
+    this.launcherWindow?.setSkipTaskbar(this.isUndetectable);
+    this.overlayWindow?.setContentProtection(this.isUndetectable);
+    if (process.platform === "darwin") {
+      if (this.isUndetectable) app.dock?.hide();
+      else app.dock?.show();
     }
-    if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
-      this.overlayWindow.setContentProtection(enable);
-    }
-    console.log(`[WindowHelper] Content Protection set to: ${enable}`);
   }
 
   public setUndetectable(state: boolean): void {
     this.isUndetectable = state;
-    this.setContentProtection(state);
-
-    if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
-      this.launcherWindow.webContents.send("undetectable-changed", state);
-    }
-
-    if (process.platform === "darwin") {
-      if (state) {
-        app.dock?.hide();
-      } else {
-        app.dock?.show();
-      }
-    }
+    updateSettings({ undetectable: state });
+    this.applyUndetectable();
+    broadcast("undetectable-changed", state);
   }
 
   public getUndetectable(): boolean {
     return this.isUndetectable;
   }
 
+  /** Runs a screen capture that never includes Nyx itself, without hiding or refocusing windows. */
+  public async withoutNyx<T>(capture: () => Promise<T>): Promise<T> {
+    const windows = [this.launcherWindow, this.overlayWindow];
+    if (process.platform === "linux") {
+      // No content protection there: hide the overlay instead.
+      const visible = this.isOverlayVisible();
+      this.overlayWindow?.hide();
+      try {
+        await new Promise((r) => setTimeout(r, 150));
+        return await capture();
+      } finally {
+        if (visible) this.overlayWindow?.showInactive();
+      }
+    }
+    for (const win of windows) win?.setContentProtection(true);
+    try {
+      // One composed frame, so the capture sees the change.
+      await new Promise((r) => setTimeout(r, this.isUndetectable ? 0 : 100));
+      return await capture();
+    } finally {
+      this.applyUndetectable();
+    }
+  }
+
+  public getOverlayDisplay(): Electron.Display {
+    return this.overlayWindow
+      ? screen.getDisplayMatching(this.overlayWindow.getBounds())
+      : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  }
+
   public centerOverlay(): void {
     if (!this.overlayWindow) return;
-
-    const display = screen.getPrimaryDisplay();
-    const { width: screenWidth, height: screenHeight } = display.workAreaSize;
-    const [windowWidth, windowHeight] = this.overlayWindow.getSize();
-
-    const x = Math.round((screenWidth - windowWidth) / 2);
-    const y = Math.round((screenHeight - windowHeight) / 2);
-
-    this.overlayWindow.setPosition(x, y);
-    this.overlayPosition = { x, y };
+    const { workArea } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const [width, height] = this.overlayWindow.getSize();
+    this.overlayWindow.setPosition(
+      Math.round(workArea.x + (workArea.width - width) / 2),
+      Math.round(workArea.y + (workArea.height - height) / 2),
+    );
   }
 
   public moveOverlay(direction: "up" | "down" | "left" | "right"): void {
     if (!this.overlayWindow) return;
-
-    if (!this.overlayPosition) {
-      const [x, y] = this.overlayWindow.getPosition();
-      this.overlayPosition = { x, y };
-    }
-
-    const step = 20;
-
-    switch (direction) {
-      case "up":
-        this.overlayPosition.y -= step;
-        break;
-      case "down":
-        this.overlayPosition.y += step;
-        break;
-      case "left":
-        this.overlayPosition.x -= step;
-        break;
-      case "right":
-        this.overlayPosition.x += step;
-        break;
-    }
-
-    this.overlayWindow.setPosition(
-      this.overlayPosition.x,
-      this.overlayPosition.y,
-    );
+    const [x, y] = this.overlayWindow.getPosition();
+    const dx = { left: -MOVE_STEP, right: MOVE_STEP, up: 0, down: 0 }[direction];
+    const dy = { up: -MOVE_STEP, down: MOVE_STEP, left: 0, right: 0 }[direction];
+    this.overlayWindow.setPosition(x + dx, y + dy);
   }
 }
 

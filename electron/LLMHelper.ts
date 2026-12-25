@@ -1,882 +1,390 @@
-import * as path from "node:path";
-import * as fs from "node:fs";
-import { app } from "electron";
-import { CHAT_SYSTEM_PROMPT } from "./prompts";
+export interface LLMConfig {
+  selectedModel: string;
+  groqKey: string;
+  geminiKey: string;
+  claudeKey: string;
+}
 
-interface ChatMessage {
-  role: "user" | "assistant" | "system";
+export interface LLMMessage {
+  role: "user" | "assistant";
   content: string;
 }
 
-interface ImageMessage extends ChatMessage {
-  images?: string[];
+export interface AskOptions {
+  system: string;
+  messages: LLMMessage[];
+  image?: { mimeType: string; base64: string };
+  /** Answer without the image, instead of failing, when the local model cannot see. */
+  imageOptional?: boolean;
+  /** Slower, better reasoning. */
+  smart?: boolean;
+  signal?: AbortSignal;
+  onChunk?: (chunk: string) => void;
 }
 
-const credentialsPath = path.join(app.getPath("userData"), "credentials.json");
+export interface AskResult {
+  content: string;
+  modelUsed: string;
+}
 
-function loadStoredCredentials(): Record<string, string> {
+const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models";
+const CLAUDE_URL = "https://api.anthropic.com/v1/messages";
+export const OLLAMA_URL = "http://127.0.0.1:11434";
+
+const GROQ_MODEL = "openai/gpt-oss-120b";
+const GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
+const GEMINI_FLASH_MODEL = "gemini-flash-latest";
+const GEMINI_PRO_MODEL = "gemini-3.1-pro-preview";
+export const CLAUDE_FAST_MODEL = "claude-haiku-5-5";
+const CLAUDE_SMART_MODEL = "claude-opus-5-6";
+// Opus would use up a plan's limits too quickly.
+const CLAUDE_PLAN_SMART_MODEL = "claude-sonnet-5-6";
+
+const MAX_HISTORY = 20;
+// Reasoning models spend part of this budget before the first visible word.
+const MAX_OUTPUT_TOKENS = 8192;
+
+/** Yields complete lines, whatever way the network splits them. */
+export async function* readLines(response: Response): AsyncGenerator<string> {
+  if (!response.body) throw new Error("The AI provider sent no response body");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = done ? "" : lines.pop()!;
+    for (const line of lines) if (line.trim()) yield line.trim();
+    if (done) return;
+  }
+}
+
+async function post(
+  provider: string,
+  url: string,
+  headers: Record<string, string>,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<Response> {
+  let response: Response;
   try {
-    if (fs.existsSync(credentialsPath)) {
-      const data = fs.readFileSync(credentialsPath, "utf-8");
-      return JSON.parse(data);
+    response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (e: any) {
+    if (e.name === "AbortError") throw e;
+    throw new Error(
+      provider === "Ollama"
+        ? "Could not reach Ollama. Is it running?"
+        : `Could not reach ${provider}. Check your internet connection.`,
+    );
+  }
+  if (!response.ok) {
+    const text = await response.text();
+    let detail = text;
+    try {
+      const parsed = JSON.parse(text);
+      detail = parsed.error?.message ?? parsed.error ?? text;
+    } catch {
+      // Not JSON: keep the raw text.
     }
-  } catch (e) {
-    console.error("Failed to load credentials:", e);
+    throw new Error(
+      `${provider} (${response.status}): ${String(detail).slice(0, 300)}`,
+    );
   }
-  return {};
+  return response;
 }
 
-function saveCredentials(creds: Record<string, string>) {
-  try {
-    fs.writeFileSync(credentialsPath, JSON.stringify(creds, null, 2));
-  } catch (e) {
-    console.error("Failed to save credentials:", e);
-  }
-}
+type CloudProvider = "groq" | "gemini" | "claude";
+type Provider = "ollama" | "claude-plan" | CloudProvider;
+type AskPlan = (
+  model: string,
+  options: AskOptions,
+  emit: (chunk: string) => void,
+) => Promise<void>;
 
 export class LLMHelper {
-  private selectedModel: string = "groq";
-  private abortController: AbortController | null = null;
+  private getConfig: () => LLMConfig;
 
-  abortStream(): void {
-    if (this.abortController) {
-      this.abortController.abort();
-      this.abortController = null;
-    }
+  private askPlan?: AskPlan;
+
+  constructor(getConfig: () => LLMConfig, askPlan?: AskPlan) {
+    this.getConfig = getConfig;
+    this.askPlan = askPlan;
   }
 
-  setModel(model: string) {
-    this.selectedModel = model;
-    const creds = loadStoredCredentials();
-    creds.selectedModel = model;
-    saveCredentials(creds);
-  }
-
-  getModel(): string {
-    const creds = loadStoredCredentials();
-    return creds.selectedModel || this.selectedModel;
-  }
-
-  async generateSummaryWithGroq(
-    prompt: string,
-    context: ChatMessage[],
-  ): Promise<{ content: string; modelUsed: string }> {
-    const storedCreds = loadStoredCredentials();
-    const groqKey = storedCreds.groqApiKey || process.env.GROQ_API_KEY;
-
-    if (groqKey) {
-      const content = await this.callGroq(
-        groqKey,
-        prompt,
-        context,
-        CHAT_SYSTEM_PROMPT,
-      );
-      return { content, modelUsed: "groq:llama-3.3-70b-versatile" };
-    }
-
-    return {
-      content: "No Groq API key available for summary generation.",
-      modelUsed: "none",
+  private pickProvider(config: LLMConfig): Provider {
+    // A local model was chosen for privacy, so it never falls back to the cloud.
+    if (config.selectedModel.startsWith("ollama-")) return "ollama";
+    // Never falls back either: another provider could charge for it.
+    if (config.selectedModel === "claude-plan") return "claude-plan";
+    const keys: Record<CloudProvider, string> = {
+      groq: config.groqKey,
+      gemini: config.geminiKey,
+      claude: config.claudeKey,
     };
-  }
-
-  async generateTitleWithGroq(
-    prompt: string,
-  ): Promise<{ content: string; modelUsed: string }> {
-    const storedCreds = loadStoredCredentials();
-    const groqKey = storedCreds.groqApiKey || process.env.GROQ_API_KEY;
-
-    if (!groqKey) {
-      return { content: "", modelUsed: "none" };
-    }
-
-    try {
-      const response = await fetch(
-        "https://api.groq.com/openai/v1/chat/completions",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${groqKey}`,
-          },
-          body: JSON.stringify({
-            model: "llama-3.3-70b-versatile",
-            messages: [{ role: "user", content: prompt }],
-            max_tokens: 30,
-            temperature: 0.3,
-          }),
-        },
-      );
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error("Groq title generation error:", errorText);
-        return { content: "", modelUsed: "none" };
-      }
-
-      const data = await response.json();
-      const text = data.choices?.[0]?.message?.content?.trim() || "";
-      return { content: text, modelUsed: "groq:llama-3.3-70b-versatile" };
-    } catch (error) {
-      console.error("Groq title generation failed:", error);
-      return { content: "", modelUsed: "none" };
-    }
-  }
-
-  async generate(
-    prompt: string,
-    context: ChatMessage[] | string[],
-    systemPrompt: string = CHAT_SYSTEM_PROMPT,
-  ): Promise<{ content: string; modelUsed: string }> {
-    const storedCreds = loadStoredCredentials();
-    const selectedModel = storedCreds.selectedModel || this.selectedModel;
-    const groqKey = storedCreds.groqApiKey || process.env.GROQ_API_KEY;
-    const geminiKey = storedCreds.geminiApiKey;
-
-    const chatHistory = this.normalizeContext(context);
-    console.log("Chat history for AI:", JSON.stringify(chatHistory, null, 2));
-    console.log("Selected model:", selectedModel);
-
-    if (selectedModel.startsWith("ollama-")) {
-      const modelName = selectedModel.replace("ollama-", "");
-      console.log("Using Ollama model:", modelName);
-      const content = await this.callOllama(
-        modelName,
-        prompt,
-        chatHistory,
-        systemPrompt,
-      );
-      console.log("Ollama content result:", content);
-      return { content, modelUsed: `ollama:${modelName}` };
-    }
-
-    if (selectedModel.startsWith("gemini") && geminiKey) {
-      const content = await this.callGemini(
-        geminiKey,
-        selectedModel,
-        prompt,
-        chatHistory,
-        systemPrompt,
-      );
-      return { content, modelUsed: `gemini:${selectedModel}` };
-    }
-
-    if (groqKey) {
-      const content = await this.callGroq(
-        groqKey,
-        prompt,
-        chatHistory,
-        systemPrompt,
-      );
-      return { content, modelUsed: "groq:llama-3.3-70b-versatile" };
-    }
-
-    console.log("No API keys found");
-    return {
-      content:
-        "Add GROQ_API_KEY or OPENAI_API_KEY to your .env file for AI assistance.",
-      modelUsed: "none",
-    };
-  }
-
-  async generateWithCustomSystemPrompt(
-    prompt: string,
-    context: ChatMessage[] | string[],
-    systemPrompt: string,
-  ): Promise<{ content: string; modelUsed: string }> {
-    return this.generate(prompt, context, systemPrompt);
-  }
-
-  private normalizeContext(context: ChatMessage[] | string[]): ChatMessage[] {
-    if (context.length === 0) return [];
-
-    if (typeof context[0] === "string") {
-      return [];
-    }
-
-    return context as ChatMessage[];
-  }
-
-  private async callOllama(
-    model: string,
-    prompt: string,
-    chatHistory: ChatMessage[],
-    systemPrompt: string,
-  ): Promise<string> {
-    const messages: { role: string; content: string }[] = [
-      { role: "system", content: systemPrompt },
-      ...chatHistory.slice(-20),
-      { role: "user", content: prompt },
-    ];
-
-    console.log(
-      "Calling Ollama with model:",
-      model,
-      "messages:",
-      JSON.stringify(messages, null, 2),
-    );
-
-    try {
-      const response = await fetch("http://localhost:11434/api/chat", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: model,
-          messages,
-          stream: false,
-        }),
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error("Ollama API error:", errorText);
-        return "";
-      }
-
-      const data = await response.json();
-      console.log("Ollama response:", JSON.stringify(data, null, 2));
-      const text = data.message?.content;
-
-      if (text) {
-        return text.trim();
-      }
-
-      return "";
-    } catch (error) {
-      console.error("Ollama API call failed:", error);
-      return "";
-    }
-  }
-
-  private async callGemini(
-    apiKey: string,
-    model: string,
-    prompt: string,
-    chatHistory: ChatMessage[],
-    systemPrompt: string,
-  ): Promise<string> {
-    const modelName =
-      model === "gemini-pro" ? "gemini-1.5-pro" : "gemini-2.0-flash";
-
-    const contents = chatHistory.slice(-20).map((msg) => ({
-      role: msg.role === "assistant" ? "model" : "user",
-      parts: [{ text: msg.content }],
-    }));
-    contents.push({ role: "user", parts: [{ text: prompt }] });
-
-    try {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [{ text: systemPrompt }],
-            },
-            contents,
-            generationConfig: {
-              maxOutputTokens: 500,
-              temperature: 0.7,
-            },
-          }),
-        },
-      );
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error("Gemini API error:", errorText);
-        return "";
-      }
-
-      const data = await response.json();
-      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
-      if (text) {
-        return text.trim();
-      }
-
-      return "";
-    } catch (error) {
-      console.error("Gemini API call failed:", error);
-      return "";
-    }
-  }
-
-  private async callGroq(
-    apiKey: string,
-    prompt: string,
-    chatHistory: ChatMessage[],
-    systemPrompt: string,
-  ): Promise<string> {
-    const messages: { role: string; content: string }[] = [
-      { role: "system", content: systemPrompt },
-      ...chatHistory.slice(-20),
-      { role: "user", content: prompt },
-    ];
-
-    try {
-      const response = await fetch(
-        "https://api.groq.com/openai/v1/chat/completions",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            model: "llama-3.3-70b-versatile",
-            messages,
-            max_tokens: 500,
-            temperature: 0.7,
-          }),
-        },
-      );
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error("Groq API error:", errorText);
-        return "";
-      }
-
-      const data = await response.json();
-      const text = data.choices?.[0]?.message?.content;
-
-      if (text) {
-        return text.trim();
-      }
-
-      return "";
-    } catch (error) {
-      console.error("Groq API call failed:", error);
-      return "";
-    }
-  }
-
-  async generateStream(
-    prompt: string,
-    context: ChatMessage[] | string[],
-    callback: (chunk: string) => void,
-  ): Promise<void> {
-    this.abortController = new AbortController();
-    const storedCreds = loadStoredCredentials();
-    const selectedModel = storedCreds.selectedModel || this.selectedModel;
-    const groqKey = storedCreds.groqApiKey || process.env.GROQ_API_KEY;
-    const geminiKey = storedCreds.geminiApiKey;
-
-    const chatHistory = this.normalizeContext(context);
-    console.log("Stream Request:", {
-      model: selectedModel,
-      promptLength: prompt.length,
-    });
-
-    if (selectedModel.startsWith("ollama-")) {
-      const modelName = selectedModel.replace("ollama-", "");
-      await this.streamOllama(
-        modelName,
-        prompt,
-        chatHistory,
-        callback,
-        this.abortController.signal,
-      );
-      return;
-    }
-
-    if (selectedModel.startsWith("gemini") && geminiKey) {
-      await this.streamGemini(
-        geminiKey,
-        selectedModel,
-        prompt,
-        chatHistory,
-        callback,
-        this.abortController.signal,
-      );
-      return;
-    }
-
-    if (groqKey) {
-      await this.streamGroq(
-        groqKey,
-        prompt,
-        chatHistory,
-        callback,
-        this.abortController.signal,
-      );
-      return;
-    }
-
-    callback("Error: No API keys configured for " + selectedModel);
-  }
-
-  private async streamOllama(
-    model: string,
-    prompt: string,
-    chatHistory: ChatMessage[],
-    onChunk: (chunk: string) => void,
-    signal?: AbortSignal,
-  ) {
-    const messages = [
-      { role: "system", content: CHAT_SYSTEM_PROMPT },
-      ...chatHistory.slice(-20),
-      { role: "user", content: prompt },
-    ];
-
-    try {
-      const response = await fetch("http://localhost:11434/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model, messages, stream: true }),
-        signal,
-      });
-
-      if (!response.body) throw new Error("No response body");
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-
-      while (true) {
-        if (signal?.aborted) break;
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split("\n").filter((line) => line.trim() !== "");
-        for (const line of lines) {
-          try {
-            const data = JSON.parse(line);
-            if (data.message?.content) {
-              console.log(
-                "Ollama raw chunk content:",
-                JSON.stringify(data.message.content),
-              );
-              onChunk(data.message.content);
-            }
-            if (data.done) break;
-          } catch (e) {
-            console.error("Error parsing Ollama chunk", e);
-          }
-        }
-      }
-    } catch (e: any) {
-      if (e.name === "AbortError") {
-        console.log("Ollama stream aborted");
-        return;
-      }
-      console.error("Ollama stream error:", e);
-      onChunk("\n[Error: Connection to Ollama failed]");
-    }
-  }
-
-  private async streamGemini(
-    apiKey: string,
-    model: string,
-    prompt: string,
-    chatHistory: ChatMessage[],
-    onChunk: (chunk: string) => void,
-    signal?: AbortSignal,
-  ) {
-    const modelName =
-      model === "gemini-pro" ? "gemini-1.5-pro" : "gemini-2.0-flash";
-    const contents = chatHistory.slice(-20).map((msg) => ({
-      role: msg.role === "assistant" ? "model" : "user",
-      parts: [{ text: msg.content }],
-    }));
-    contents.push({ role: "user", parts: [{ text: prompt }] });
-
-    try {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:streamGenerateContent?key=${apiKey}&alt=sse`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: CHAT_SYSTEM_PROMPT }] },
-            contents,
-            generationConfig: { maxOutputTokens: 2000, temperature: 0.7 },
-          }),
-          signal,
-        },
-      );
-
-      if (!response.body) throw new Error("No response body");
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-
-      let buffer = "";
-
-      while (true) {
-        if (signal?.aborted) break;
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-
-        const lines = buffer.split("\n\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          if (line.startsWith("data: ")) {
-            const jsonStr = line.substring(6).trim();
-            if (jsonStr === "[DONE]") return;
-            try {
-              const data = JSON.parse(jsonStr);
-              const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-              if (text) onChunk(text);
-            } catch (e) {}
-          }
-        }
-      }
-    } catch (e: any) {
-      if (e.name === "AbortError") {
-        console.log("Gemini stream aborted");
-        return;
-      }
-      console.error("Gemini stream error:", e);
-      onChunk("\n[Error: Gemini API failure]");
-    }
-  }
-
-  private async streamGroq(
-    apiKey: string,
-    prompt: string,
-    chatHistory: ChatMessage[],
-    onChunk: (chunk: string) => void,
-    signal?: AbortSignal,
-  ) {
-    const messages = [
-      { role: "system", content: CHAT_SYSTEM_PROMPT },
-      ...chatHistory.slice(-20),
-      { role: "user", content: prompt },
-    ];
-
-    try {
-      const response = await fetch(
-        "https://api.groq.com/openai/v1/chat/completions",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            model: "llama-3.3-70b-versatile",
-            messages,
-            max_tokens: 1000,
-            temperature: 0.7,
-            stream: true,
-          }),
-          signal,
-        },
-      );
-
-      if (!response.body) throw new Error("No response body");
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-
-      let buffer = "";
-
-      while (true) {
-        if (signal?.aborted) break;
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          if (line.trim() === "") continue;
-          if (line.trim() === "data: [DONE]") return;
-          if (line.startsWith("data: ")) {
-            try {
-              const data = JSON.parse(line.substring(6));
-              const content = data.choices?.[0]?.delta?.content;
-              if (content) onChunk(content);
-            } catch (e) {}
-          }
-        }
-      }
-    } catch (e: any) {
-      if (e.name === "AbortError") {
-        console.log("Groq stream aborted");
-        return;
-      }
-      console.error("Groq stream error:", e);
-      onChunk("\n[Error: Groq API failure]");
-    }
-  }
-
-  async analyzeImageWithStream(
-    prompt: string,
-    imagePath: string,
-    chatHistory: ChatMessage[],
-    onChunk: (chunk: string) => void,
-  ): Promise<void> {
-    const storedCreds = loadStoredCredentials();
-    const selectedModel = storedCreds.selectedModel || this.selectedModel;
-    const geminiKey = storedCreds.geminiApiKey;
-    const groqKey = storedCreds.groqApiKey || process.env.GROQ_API_KEY;
-
-    const imageBuffer = fs.readFileSync(imagePath);
-    const base64Image = imageBuffer.toString("base64");
-    const mimeType = imagePath.endsWith(".png") ? "image/png" : "image/jpeg";
-
-    const cleanHistory = [...chatHistory];
-    if (
-      cleanHistory.length > 0 &&
-      cleanHistory[cleanHistory.length - 1].role === "user" &&
-      cleanHistory[cleanHistory.length - 1].content === prompt
-    ) {
-      cleanHistory.pop();
-    }
-
-    if (groqKey) {
-      await this.streamGroqWithImage(
-        groqKey,
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        prompt,
-        base64Image,
-        mimeType,
-        cleanHistory,
-        onChunk,
-      );
-      return;
-    }
-
-    if (selectedModel.startsWith("ollama-")) {
-      const modelName = selectedModel.replace("ollama-", "");
-      await this.streamOllamaWithImage(
-        modelName,
-        prompt,
-        base64Image,
-        cleanHistory,
-        onChunk,
-      );
-      return;
-    }
-
-    if (selectedModel.startsWith("gemini") && geminiKey) {
-      await this.streamGeminiWithImage(
-        geminiKey,
-        selectedModel,
-        prompt,
-        base64Image,
-        mimeType,
-        cleanHistory,
-        onChunk,
-      );
-      return;
-    }
-
-    onChunk(
-      "[Error: Image analysis requires Gemini or Ollama with vision support]",
+    const all = Object.keys(keys) as CloudProvider[];
+    const selected = all.find((p) => config.selectedModel.startsWith(p));
+    if (selected && keys[selected]) return selected;
+    const fallback = all.find((p) => keys[p]);
+    if (fallback) return fallback;
+    throw new Error(
+      "No AI model configured. Add a Groq, Gemini or Claude key, or pick a local Ollama model, in Settings > AI Providers.",
     );
   }
 
-  private async streamOllamaWithImage(
-    model: string,
-    prompt: string,
-    base64Image: string,
-    chatHistory: ChatMessage[],
-    onChunk: (chunk: string) => void,
-  ): Promise<void> {
-    const messages: { role: string; content: string; images?: string[] }[] = [
-      { role: "system", content: CHAT_SYSTEM_PROMPT },
-      ...chatHistory.slice(-20),
-      { role: "user", content: prompt, images: [base64Image] },
-    ];
+  async ask(options: AskOptions): Promise<AskResult> {
+    const config = this.getConfig();
+    const provider = this.pickProvider(config);
+    const request = {
+      ...options,
+      messages: options.messages.slice(-MAX_HISTORY),
+    };
+    let content = "";
+    const emit = (chunk: string) => {
+      content += chunk;
+      options.onChunk?.(chunk);
+    };
 
+    let modelUsed = "";
     try {
-      const response = await fetch("http://localhost:11434/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model, messages, stream: true }),
-      });
-
-      if (!response.body) throw new Error("No response body");
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split("\n").filter((line) => line.trim() !== "");
-        for (const line of lines) {
-          try {
-            const data = JSON.parse(line);
-            if (data.message?.content) {
-              onChunk(data.message.content);
-            }
-            if (data.done) break;
-          } catch (e) {
-            console.error("Error parsing Ollama chunk", e);
-          }
-        }
+      if (provider === "ollama") {
+        const model = config.selectedModel.slice("ollama-".length);
+        modelUsed = `ollama:${model}`;
+        await this.askOllama(model, request, emit);
+      } else if (provider === "claude-plan") {
+        const model = options.smart ? CLAUDE_PLAN_SMART_MODEL : CLAUDE_FAST_MODEL;
+        modelUsed = `claude:${model}`;
+        await this.askPlan!(model, request, emit);
+      } else if (provider === "gemini") {
+        const model =
+          options.smart || config.selectedModel === "gemini-pro"
+            ? GEMINI_PRO_MODEL
+            : GEMINI_FLASH_MODEL;
+        modelUsed = `gemini:${model}`;
+        await this.askGemini(config.geminiKey, model, request, emit);
+      } else if (provider === "claude") {
+        const model =
+          options.smart || config.selectedModel === "claude-opus"
+            ? CLAUDE_SMART_MODEL
+            : CLAUDE_FAST_MODEL;
+        modelUsed = `claude:${model}`;
+        await this.askClaude(config.claudeKey, model, request, emit);
+      } else {
+        const model = options.image ? GROQ_VISION_MODEL : GROQ_MODEL;
+        modelUsed = `groq:${model}`;
+        await this.askGroq(config.groqKey, model, request, emit);
       }
-    } catch (e) {
-      console.error("Ollama image stream error:", e);
-      onChunk("\n[Error: Connection to Ollama failed]");
+    } catch (e: any) {
+      if (e.name !== "AbortError") throw e;
     }
+
+    if (!content.trim() && !options.signal?.aborted) {
+      throw new Error("The model returned an empty answer. Try again.");
+    }
+    return { content: content.trim(), modelUsed };
   }
 
-  private async streamGeminiWithImage(
-    apiKey: string,
+  private async askGroq(
+    key: string,
     model: string,
-    prompt: string,
-    base64Image: string,
-    mimeType: string,
-    chatHistory: ChatMessage[],
-    onChunk: (chunk: string) => void,
-  ): Promise<void> {
-    const modelName =
-      model === "gemini-pro" ? "gemini-1.5-pro" : "gemini-2.0-flash";
-
-    const contents = chatHistory.slice(-20).map((msg) => ({
-      role: msg.role === "assistant" ? "model" : "user",
-      parts: [{ text: msg.content }] as { text: string }[],
-    }));
-
-    contents.push({
-      role: "user",
-      parts: [
-        { text: prompt },
-        { inlineData: { mimeType, data: base64Image } },
-      ] as any,
-    });
-
-    try {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:streamGenerateContent?key=${apiKey}&alt=sse`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: CHAT_SYSTEM_PROMPT }] },
-            contents,
-            generationConfig: { maxOutputTokens: 2000, temperature: 0.7 },
-          }),
-        },
-      );
-
-      if (!response.body) throw new Error("No response body");
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          if (line.startsWith("data: ")) {
-            const jsonStr = line.substring(6).trim();
-            if (jsonStr === "[DONE]") return;
-            try {
-              const data = JSON.parse(jsonStr);
-              const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-              if (text) onChunk(text);
-            } catch (e) {}
-          }
-        }
-      }
-    } catch (e) {
-      console.error("Gemini image stream error:", e);
-      onChunk("\n[Error: Gemini API failure]");
-    }
-  }
-
-  private async streamGroqWithImage(
-    apiKey: string,
-    model: string,
-    prompt: string,
-    base64Image: string,
-    mimeType: string,
-    chatHistory: ChatMessage[],
-    onChunk: (chunk: string) => void,
-  ): Promise<void> {
-    const messages: any[] = [
-      { role: "system", content: CHAT_SYSTEM_PROMPT },
-      ...chatHistory.slice(-20),
+    { system, messages, image, smart, signal }: AskOptions,
+    emit: (chunk: string) => void,
+  ) {
+    const last = messages[messages.length - 1];
+    const response = await post(
+      "Groq",
+      GROQ_URL,
+      { Authorization: `Bearer ${key}` },
       {
-        role: "user",
-        content: [
-          { type: "text", text: prompt },
-          {
-            type: "image_url",
-            image_url: {
-              url: `data:${mimeType};base64,${base64Image}`,
-            },
-          },
+        model,
+        stream: true,
+        // Groq counts this against the tokens-per-minute limit, which is 8k on free keys.
+        max_completion_tokens: smart ? 4096 : 2048,
+        messages: [
+          { role: "system", content: system },
+          ...messages.slice(0, -1),
+          image
+            ? {
+                role: "user",
+                content: [
+                  { type: "text", text: last.content },
+                  {
+                    type: "image_url",
+                    image_url: {
+                      url: `data:${image.mimeType};base64,${image.base64}`,
+                    },
+                  },
+                ],
+              }
+            : last,
+        ],
+        ...(model === GROQ_MODEL
+          ? { include_reasoning: false, reasoning_effort: smart ? "high" : "low" }
+          : { reasoning_format: "hidden", reasoning_effort: smart ? "high" : "none" }),
+      },
+      signal,
+    );
+    for await (const line of readLines(response)) {
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") return;
+      const parsed = JSON.parse(data);
+      if (parsed.error) throw new Error(`Groq: ${parsed.error.message}`);
+      const text = parsed.choices?.[0]?.delta?.content;
+      if (text) emit(text);
+    }
+  }
+
+  private async askClaude(
+    key: string,
+    model: string,
+    { system, messages, image, smart, signal }: AskOptions,
+    emit: (chunk: string) => void,
+  ) {
+    const last = messages[messages.length - 1];
+    // Claude rejects empty messages and a conversation that starts with the assistant.
+    const history = messages.slice(0, -1).filter((m) => m.content.trim());
+    while (history[0]?.role === "assistant") history.shift();
+
+    const fast = model === CLAUDE_FAST_MODEL;
+    const response = await post(
+      "Claude",
+      CLAUDE_URL,
+      {
+        "x-api-key": key,
+        "anthropic-version": "2026-10-21",
+        ...(fast ? {} : { "anthropic-beta": "server-side-fallback-2026-07-01" }),
+      },
+      {
+        model,
+        stream: true,
+        max_tokens: MAX_OUTPUT_TOKENS,
+        system,
+        messages: [
+          ...history,
+          image
+            ? {
+                role: "user",
+                content: [
+                  {
+                    type: "image",
+                    source: {
+                      type: "base64",
+                      media_type: image.mimeType,
+                      data: image.base64,
+                    },
+                  },
+                  { type: "text", text: last.content },
+                ],
+              }
+            : last,
+        ],
+        output_config: { effort: smart ? "medium" : "low" },
+        // Thinking delays the first word. Opus cannot turn it off; Haiku has no `fallbacks`.
+        ...(fast ? { thinking: { type: "disabled" } } : { fallbacks: "default" }),
+      },
+      signal,
+    );
+    for await (const line of readLines(response)) {
+      if (!line.startsWith("data:")) continue;
+      const event = JSON.parse(line.slice(5));
+      if (event.type === "error") throw new Error(`Claude: ${event.error.message}`);
+      if (event.delta?.type === "text_delta") emit(event.delta.text);
+      if (event.delta?.stop_reason === "refusal")
+        throw new Error("Claude declined to answer this. Rephrase it or pick another model.");
+    }
+  }
+
+  private async askGemini(
+    key: string,
+    model: string,
+    { system, messages, image, signal }: AskOptions,
+    emit: (chunk: string) => void,
+  ) {
+    const contents = messages.map((m, i) => ({
+      role: m.role === "assistant" ? "model" : "user",
+      parts: [
+        { text: m.content },
+        ...(image && i === messages.length - 1
+          ? [{ inlineData: { mimeType: image.mimeType, data: image.base64 } }]
+          : []),
+      ],
+    }));
+    const response = await post(
+      "Gemini",
+      `${GEMINI_URL}/${model}:streamGenerateContent?alt=sse`,
+      { "x-goog-api-key": key },
+      {
+        systemInstruction: { parts: [{ text: system }] },
+        contents,
+        generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS },
+      },
+      signal,
+    );
+    for await (const line of readLines(response)) {
+      if (!line.startsWith("data:")) continue;
+      const parts = JSON.parse(line.slice(5)).candidates?.[0]?.content?.parts;
+      for (const part of parts ?? []) {
+        if (part.text && !part.thought) emit(part.text);
+      }
+    }
+  }
+
+  private async askOllama(
+    model: string,
+    { system, messages, image, imageOptional, signal }: AskOptions,
+    emit: (chunk: string) => void,
+  ) {
+    let images = image ? [image.base64] : undefined;
+    if (images) {
+      const info = await (
+        await post("Ollama", `${OLLAMA_URL}/api/show`, {}, { model }, signal)
+      ).json();
+      if (info.capabilities && !info.capabilities.includes("vision")) {
+        if (!imageOptional) {
+          throw new Error(
+            `${model} cannot read images. Pick a vision model in Settings > AI Providers.`,
+          );
+        }
+        images = undefined;
+      }
+    }
+    const last = messages[messages.length - 1];
+    const response = await post(
+      "Ollama",
+      `${OLLAMA_URL}/api/chat`,
+      {},
+      {
+        model,
+        stream: true,
+        // The small default context silently drops the start of the prompt.
+        options: { num_ctx: 8192 },
+        messages: [
+          { role: "system", content: system },
+          ...messages.slice(0, -1),
+          { ...last, images },
         ],
       },
-    ];
-
-    try {
-      const response = await fetch(
-        "https://api.groq.com/openai/v1/chat/completions",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            model: model,
-            messages,
-            max_tokens: 1000,
-            temperature: 0.7,
-            stream: true,
-          }),
-        },
-      );
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error("Groq API error:", errorText);
-        onChunk(`\n[Error from Groq: ${errorText}]`);
-        return;
+      signal,
+    );
+    let thinking = false;
+    for await (const line of readLines(response)) {
+      const data = JSON.parse(line);
+      if (data.error) throw new Error(`Ollama: ${data.error}`);
+      if (data.message?.thinking) {
+        emit((thinking ? "" : "<think>") + data.message.thinking);
+        thinking = true;
       }
-
-      if (!response.body) throw new Error("No response body");
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          if (line.trim() === "") continue;
-          if (line.trim() === "data: [DONE]") return;
-          if (line.startsWith("data: ")) {
-            try {
-              const data = JSON.parse(line.substring(6));
-              const content = data.choices?.[0]?.delta?.content;
-              if (content) onChunk(content);
-            } catch (e) {}
-          }
-        }
+      if (data.message?.content) {
+        emit((thinking ? "</think>" : "") + data.message.content);
+        thinking = false;
       }
-    } catch (e) {
-      console.error("Groq image stream error:", e);
-      onChunk("\n[Error: Groq API failure]");
     }
   }
 }
-
-export const llmHelper = new LLMHelper();

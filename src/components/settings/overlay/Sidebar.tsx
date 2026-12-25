@@ -2,6 +2,7 @@ import React from "react";
 import {
   Monitor,
   FlaskConical,
+  Layers,
   Mic,
   Keyboard,
   Info,
@@ -23,6 +24,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const tabs = [
     { id: "general", label: "General", icon: Monitor },
     { id: "ai-providers", label: "AI Providers", icon: FlaskConical },
+    { id: "modes", label: "Modes", icon: Layers },
     { id: "audio", label: "Audio", icon: Mic },
     { id: "keybinds", label: "Keybinds", icon: Keyboard },
     { id: "about", label: "About", icon: Info },

@@ -14,6 +14,14 @@ const THEME_COLORS = {
   light: { color: "#f2efe9", symbolColor: "#000000" },
 };
 
+const searchableText = (chat: ChatFile) =>
+  [
+    chat.title,
+    chat.summary?.overview,
+    ...(chat.transcript ?? []).map((l) => l.text),
+    ...chat.messages.map((m) => m.content),
+  ].join("\n");
+
 export default function Launcher() {
   const electron = useElectron();
   const [chats, setChats] = useState<ChatFile[]>([]);
@@ -21,9 +29,11 @@ export default function Launcher() {
   const [forwardChat, setForwardChat] = useState<ChatFile | null>(null);
   const [isOverlayOpen, setIsOverlayOpen] = useState(false);
   const [overlayChat, setOverlayChat] = useState<ChatFile | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [settingsTab, setSettingsTab] = useState("general");
   const [overlayInitialQuery, setOverlayInitialQuery] = useState<string>("");
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isDetectable, setIsDetectable] = useState(false);
+  const [isUndetectable, setIsUndetectable] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [isOverlayVisible, setIsOverlayVisible] = useState(false);
 
@@ -56,19 +66,19 @@ export default function Launcher() {
         title: chat.title,
         date: new Date(chat.createdAt).toISOString(),
         duration: "",
-        summary: chat.messages[chat.messages.length - 1]?.content || "",
+        summary: searchableText(chat),
       })),
     [chats],
   );
 
   useEffect(() => {
     if (window.electronAPI?.getUndetectable) {
-      window.electronAPI.getUndetectable().then(setIsDetectable);
+      window.electronAPI.getUndetectable().then(setIsUndetectable);
     }
 
     const unsubscribe = window.electronAPI?.onUndetectableChanged?.(
       (newState) => {
-        setIsDetectable(newState);
+        setIsUndetectable(newState);
       },
     );
 
@@ -110,7 +120,7 @@ export default function Launcher() {
 
   useEffect(() => {
     const handler = (data: { type: string }) => {
-      if (data.type === "chat_deleted" || data.type === "chat_created") {
+      if (["chat_deleted", "chat_created", "chat_updated"].includes(data.type)) {
         loadChats();
       }
     };
@@ -157,16 +167,38 @@ export default function Launcher() {
     [],
   );
 
-  const handleCloseOverlay = useCallback(() => {
-    setIsOverlayOpen(false);
+  const handleCloseChatOverlay = useCallback(() => setIsOverlayOpen(false), []);
+
+  const handleAskHistory = useCallback((query: string) => {
     setOverlayChat(null);
-    setOverlayInitialQuery("");
-    setIsOverlayVisible(false);
-    window.electronAPI?.hideOverlay?.();
-    loadChats();
-  }, [loadChats]);
+    setOverlayInitialQuery(query);
+    setIsOverlayOpen(true);
+  }, []);
+
+  const handleEndSession = useCallback(async () => {
+    await window.electronAPI.stopMeeting();
+    await window.electronAPI.hideOverlay();
+  }, []);
+
+  useEffect(
+    () =>
+      window.electronAPI.onOpenInLauncher(async ({ settingsTab, chatId }) => {
+        if (settingsTab) {
+          setSettingsTab(settingsTab);
+          setIsSettingsOpen(true);
+        }
+        const chat = chatId && (await window.electronAPI.getChatFile(chatId));
+        if (chat) {
+          setIsSettingsOpen(false);
+          setForwardChat(null);
+          setSelectedChat(chat);
+        }
+      }),
+    [],
+  );
 
   const handleOpenSettings = useCallback(() => {
+    setSettingsTab("general");
     setIsSettingsOpen(true);
   }, []);
 
@@ -194,6 +226,7 @@ export default function Launcher() {
           </div>
           <button
             onClick={selectedChat ? handleBack : undefined}
+            aria-label="Back"
             disabled={!selectedChat}
             className={`
               transition-all duration-300 p-1 flex items-center justify-center mt-1 ml-2
@@ -208,6 +241,7 @@ export default function Launcher() {
           </button>
           <button
             onClick={handleForward}
+            aria-label="Forward"
             disabled={!forwardChat}
             className={`
               transition-all duration-300 p-1 flex items-center justify-center mt-1
@@ -224,19 +258,8 @@ export default function Launcher() {
         {!selectedChat && (
           <Header
             meetings={meetings}
-            onAIQuery={(query) => {
-              const matchingChat = chats.find(
-                (c) =>
-                  c.title.toLowerCase().includes(query.toLowerCase()) ||
-                  c.messages.some((m) =>
-                    m.content.toLowerCase().includes(query.toLowerCase()),
-                  ),
-              );
-              if (matchingChat) {
-                handleOpenChat(matchingChat);
-              }
-            }}
-            onLiteralSearch={() => {}}
+            onAIQuery={handleAskHistory}
+            onLiteralSearch={setSearchQuery}
             onOpenMeeting={(meetingId) => {
               const chat = chats.find((c) => c.id === meetingId);
               if (chat) {
@@ -247,14 +270,14 @@ export default function Launcher() {
         )}
       </header>
 
-      {isDetectable && (
+      {isUndetectable && (
         <div className="absolute top-[41px] left-1 right-1 bottom-1 border-2 border-dashed border-white/20 rounded-2xl pointer-events-none z-[100]" />
       )}
       {!selectedChat && (
         <Banner
           onRefresh={handleBannerRefresh}
           isOverlayVisible={isOverlayVisible}
-          onCloseOverlay={handleCloseOverlay}
+          onCloseOverlay={handleEndSession}
         />
       )}
 
@@ -266,21 +289,30 @@ export default function Launcher() {
           onOpenOverlay={handleOpenOverlay}
         />
       ) : (
-        <Chats onOpenChat={handleOpenChat} refreshKey={refreshKey} />
+        <Chats
+          onOpenChat={handleOpenChat}
+          refreshKey={refreshKey}
+          searchQuery={searchQuery}
+          matches={(chat) =>
+            searchableText(chat).toLowerCase().includes(searchQuery.toLowerCase())
+          }
+          onClearSearch={() => setSearchQuery("")}
+        />
       )}
 
       <ChatOverlay
         isOpen={isOverlayOpen}
-        onClose={handleCloseOverlay}
-        chatContext={{
-          title: overlayChat?.title || "",
-          createdAt: overlayChat?.createdAt || 0,
-          messages: overlayChat?.messages || [],
-        }}
+        onClose={handleCloseChatOverlay}
+        chatId={overlayChat?.id}
+        title={overlayChat?.title}
         initialQuery={overlayInitialQuery}
       />
 
-      <SettingsOverlay isOpen={isSettingsOpen} onClose={handleCloseSettings} />
+      <SettingsOverlay
+        isOpen={isSettingsOpen}
+        initialTab={settingsTab}
+        onClose={handleCloseSettings}
+      />
     </div>
   );
 }

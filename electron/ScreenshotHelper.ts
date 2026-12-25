@@ -1,17 +1,13 @@
-import {
-  desktopCapturer,
-  screen,
-  BrowserWindow,
-  app,
-  clipboard,
-} from "electron";
+import { desktopCapturer, app, clipboard, shell } from "electron";
 import { exec } from "child_process";
+import { randomUUID } from "crypto";
 import { promisify } from "util";
 import * as fs from "fs";
 import * as path from "path";
-import * as uuid from "uuid";
+import { windowHelper } from "./WindowHelper";
 
 const execAsync = promisify(exec);
+const SNIP_TIMEOUT_MS = 30_000;
 
 export interface ScreenshotResult {
   path: string;
@@ -23,148 +19,96 @@ export class ScreenshotHelper {
 
   constructor() {
     this.screenshotDir = path.join(app.getPath("userData"), "screenshots");
-    if (!fs.existsSync(this.screenshotDir)) {
-      fs.mkdirSync(this.screenshotDir, { recursive: true });
-    }
+    fs.mkdirSync(this.screenshotDir, { recursive: true });
   }
 
+  private newPath(): string {
+    return path.join(this.screenshotDir, `${randomUUID()}.png`);
+  }
+
+  private save(png: Buffer): ScreenshotResult {
+    const filePath = this.newPath();
+    fs.writeFileSync(filePath, png);
+    return {
+      path: filePath,
+      preview: `data:image/png;base64,${png.toString("base64")}`,
+    };
+  }
+
+  /** Captures the display the overlay is on. */
   async takeScreenshot(): Promise<ScreenshotResult> {
-    const filename = `${uuid.v4()}.png`;
-    const filePath = path.join(this.screenshotDir, filename);
-
-    const win = BrowserWindow.getFocusedWindow();
-    const wasVisible = win?.isVisible() ?? false;
-    if (win && wasVisible) {
-      win.hide();
-    }
-
-    await new Promise((r) => setTimeout(r, 100));
-
-    try {
-      const sources = await desktopCapturer.getSources({
+    const display = windowHelper.getOverlayDisplay();
+    const sources = await windowHelper.withoutNyx(() =>
+      desktopCapturer.getSources({
         types: ["screen"],
         thumbnailSize: { width: 1920, height: 1080 },
-      });
-
-      if (sources.length === 0) {
-        throw new Error("No screen found");
-      }
-
-      const primaryDisplay = screen.getPrimaryDisplay();
-      const source =
-        sources.find((s) => s.display_id === String(primaryDisplay.id)) ||
-        sources[0];
-
-      const pngBuffer = source.thumbnail.toPNG();
-      fs.writeFileSync(filePath, pngBuffer);
-
-      const preview = this.getPreview(pngBuffer);
-
-      return { path: filePath, preview };
-    } finally {
-      if (win && wasVisible) {
-        win.show();
-      }
+      }),
+    );
+    const source =
+      sources.find((s) => s.display_id === String(display.id)) || sources[0];
+    if (!source || source.thumbnail.isEmpty()) {
+      throw new Error("Could not capture the screen");
     }
+    return this.save(source.thumbnail.toPNG());
   }
 
   async takeSelectiveScreenshot(): Promise<ScreenshotResult> {
-    const filename = `${uuid.v4()}.png`;
-    const filePath = path.join(this.screenshotDir, filename);
-
-    const win = BrowserWindow.getFocusedWindow();
-    const wasVisible = win?.isVisible() ?? false;
-    if (win && wasVisible) {
-      win.hide();
+    if (process.platform === "win32") {
+      return this.save(await windowHelper.withoutNyx(() => this.snipOnWindows()));
     }
-
-    await new Promise((r) => setTimeout(r, 100));
-
-    try {
-      if (process.platform === "darwin") {
-        await execAsync(`screencapture -i -x "${filePath}"`);
-      } else if (process.platform === "win32") {
-        const { spawn } = require("child_process");
-
-        clipboard.clear();
-
-        await new Promise<void>((resolve) => {
-          const ps = spawn("powershell.exe", [
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            `Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.SendKeys]::SendWait('+(%{PRTSC})')`,
-          ]);
-
-          ps.on("close", () => resolve());
-          setTimeout(() => resolve(), 1000);
-        });
-
-        await new Promise((r) => setTimeout(r, 2000));
-
-        const image = clipboard.readImage();
-        if (image.isEmpty()) {
-          throw new Error("Screenshot cancelled or failed");
-        }
-
-        const pngBuffer = image.toPNG();
-        fs.writeFileSync(filePath, pngBuffer);
-      } else {
-        await execAsync(`gnome-screenshot -a -f "${filePath}"`);
-      }
-
-      if (!fs.existsSync(filePath)) {
-        throw new Error("Screenshot cancelled or failed");
-      }
-
-      const pngBuffer = fs.readFileSync(filePath);
-      const preview = this.getPreview(pngBuffer);
-
-      return { path: filePath, preview };
-    } finally {
-      if (win && wasVisible) {
-        win.show();
-      }
-    }
-  }
-
-  async saveBase64Image(base64Data: string): Promise<ScreenshotResult> {
-    const filename = `${uuid.v4()}.png`;
-    const filePath = path.join(this.screenshotDir, filename);
-
-    const base64Image = base64Data.replace(/^data:image\/\w+;base64,/, "");
-    const buffer = Buffer.from(base64Image, "base64");
-    fs.writeFileSync(filePath, buffer);
-
-    const preview = this.getPreview(buffer);
+    const filePath = this.newPath();
+    await windowHelper
+      .withoutNyx(() =>
+        execAsync(
+          process.platform === "darwin"
+            ? `screencapture -i -x "${filePath}"`
+            : `gnome-screenshot -a -f "${filePath}"`,
+        ),
+      )
+      .catch(() => {});
+    if (!fs.existsSync(filePath)) throw new Error("Screenshot cancelled");
+    const preview = `data:image/png;base64,${fs.readFileSync(filePath, "base64")}`;
     return { path: filePath, preview };
   }
 
-  private getPreview(buffer: Buffer): string {
-    return `data:image/png;base64,${buffer.toString("base64")}`;
-  }
-
-  async deleteScreenshot(filePath: string): Promise<boolean> {
-    try {
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-      }
-      return true;
-    } catch {
-      return false;
+  /** Opens the Windows snipping bar and waits for its image to reach the clipboard. */
+  private async snipOnWindows(): Promise<Buffer> {
+    const before = clipboard.readImage().toDataURL();
+    await shell.openExternal("ms-screenclip:");
+    const deadline = Date.now() + SNIP_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 300));
+      const image = clipboard.readImage();
+      if (!image.isEmpty() && image.toDataURL() !== before) return image.toPNG();
     }
+    throw new Error("Screenshot cancelled");
   }
 
-  async captureScreen(displayId: string): Promise<Buffer> {
-    const sources = await desktopCapturer.getSources({
-      types: ["screen"],
-      thumbnailSize: { width: 1920, height: 1080 },
-    });
-    const source =
-      sources.find((s) => s.display_id === displayId) || sources[0];
-    if (!source) throw new Error("No screen found");
-    return source.thumbnail.toPNG();
+  saveBase64Image(base64Data: string): ScreenshotResult {
+    return this.save(
+      Buffer.from(base64Data.replace(/^data:image\/[\w+.-]+;base64,/, ""), "base64"),
+    );
+  }
+
+  private isOurs(filePath: string): boolean {
+    return path.dirname(path.resolve(filePath)) === path.resolve(this.screenshotDir);
+  }
+
+  read(filePath: string): { mimeType: string; base64: string } {
+    if (!this.isOurs(filePath)) throw new Error("Unknown screenshot");
+    const buffer = fs.readFileSync(filePath);
+    // Pasted images keep their own format inside the .png name.
+    const mimeType =
+      buffer[0] === 0xff
+        ? "image/jpeg"
+        : buffer.subarray(8, 12).toString() === "WEBP"
+          ? "image/webp"
+          : "image/png";
+    return { mimeType, base64: buffer.toString("base64") };
+  }
+
+  deleteScreenshot(filePath: string): void {
+    if (this.isOurs(filePath)) fs.rmSync(filePath, { force: true });
   }
 }
 

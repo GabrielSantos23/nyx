@@ -12,7 +12,6 @@ import {
   RefreshCw,
   Check,
   X,
-  ArrowDown,
   ExternalLink,
 } from "lucide-react";
 import { analytics } from "@/lib/analytics/analytics.service";
@@ -36,14 +35,10 @@ export const GeneralSettings: React.FC<GeneralSettingsProps> = ({
     "idle" | "checking" | "available" | "uptodate" | "error"
   >("idle");
   const [appVersion, setAppVersion] = useState<string>("...");
+  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const [latestRelease, setLatestRelease] = useState<any>(null);
   const themeDropdownRef = useRef<HTMLDivElement>(null);
   const toast = useToast();
-
-  const [showTranscript, setShowTranscript] = useState(() => {
-    const stored = localStorage.getItem("nyx_interviewer_transcript");
-    return stored !== "false";
-  });
 
   useEffect(() => {
     if (window.electronAPI?.onUndetectableChanged) {
@@ -111,11 +106,11 @@ export const GeneralSettings: React.FC<GeneralSettingsProps> = ({
     }
     if (window.electronAPI?.onUpdateNotAvailable) {
       unsubs.push(
-        window.electronAPI.onUpdateNotAvailable(() => {
+        window.electronAPI.onUpdateNotAvailable(async () => {
           setUpdateStatus("uptodate");
           toast.show({
             title: "You're up to date",
-            description: `Nyx v${appVersion} is the latest version.`,
+            description: `Nyx v${await window.electronAPI.getAppVersion()} is the latest version.`,
             variant: "success",
             duration: 4000,
           });
@@ -128,8 +123,9 @@ export const GeneralSettings: React.FC<GeneralSettingsProps> = ({
         window.electronAPI.onUpdateError((err: string) => {
           console.error("[Settings] Update error:", err);
           setUpdateStatus("error");
+          setDownloadProgress(null);
           toast.show({
-            title: "Update check failed",
+            title: "Update failed",
             description: err || "Could not reach GitHub. Try again later.",
             variant: "error",
             duration: 5000,
@@ -138,6 +134,8 @@ export const GeneralSettings: React.FC<GeneralSettingsProps> = ({
         }),
       );
     }
+
+    unsubs.push(window.electronAPI.onUpdateDownloadProgress(setDownloadProgress));
 
     return () => {
       unsubs.forEach((unsub) => {
@@ -158,15 +156,6 @@ export const GeneralSettings: React.FC<GeneralSettingsProps> = ({
       }
     }
   }, [isOpen]);
-
-  useEffect(() => {
-    const handleStorage = () => {
-      const stored = localStorage.getItem("nyx_interviewer_transcript");
-      setShowTranscript(stored !== "false");
-    };
-    window.addEventListener("storage", handleStorage);
-    return () => window.removeEventListener("storage", handleStorage);
-  }, []);
 
   const handleSetTheme = async (mode: "system" | "light" | "dark") => {
     setThemeMode(mode);
@@ -225,11 +214,9 @@ export const GeneralSettings: React.FC<GeneralSettingsProps> = ({
             </h3>
           </div>
           <p className="text-xs text-text-secondary">
-            Nyx is currently {isUndetectable ? "undetectable" : "detectable"} by
-            screen-sharing.{" "}
-            <button className="text-blue-400 hover:underline">
-              Supported apps here
-            </button>
+            {isUndetectable
+              ? "Screen sharing and recordings do not show Nyx. It also leaves the taskbar; open it from the tray icon."
+              : "Anyone you share your screen with can see Nyx."}
           </p>
         </div>
         <div
@@ -404,15 +391,15 @@ export const GeneralSettings: React.FC<GeneralSettingsProps> = ({
               onClick={async () => {
                 if (updateStatus === "available") {
                   try {
-                    await window.electronAPI.openReleasesPage();
+                    await window.electronAPI.downloadUpdate();
                   } catch (err) {
-                    console.error("Failed to open releases page:", err);
+                    console.error("Failed to download the update:", err);
                   }
                 } else {
                   handleCheckForUpdates();
                 }
               }}
-              disabled={updateStatus === "checking"}
+              disabled={updateStatus === "checking" || downloadProgress !== null}
               className={`px-5 py-2 rounded-lg text-[13px] font-bold transition-all flex items-center gap-2 shrink-0 ${
                 updateStatus === "checking"
                   ? "bg-bg-input text-text-tertiary cursor-wait"
@@ -425,7 +412,12 @@ export const GeneralSettings: React.FC<GeneralSettingsProps> = ({
                         : "bg-bg-component hover:bg-bg-input text-text-primary"
               }`}
             >
-              {updateStatus === "checking" ? (
+              {downloadProgress !== null ? (
+                <>
+                  <RefreshCw size={14} className="animate-spin" />
+                  Downloading {downloadProgress}%
+                </>
+              ) : updateStatus === "checking" ? (
                 <>
                   <RefreshCw size={14} className="animate-spin" />
                   Checking...

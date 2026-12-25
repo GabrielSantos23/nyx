@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { X, Copy, Check, ArrowUp } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
+import MessageRenderer from "./ChatDetails/MessageRenderer";
+import { getModelDisplayName } from "./ChatDetails/utils";
 
 interface Message {
   id: string;
@@ -10,19 +12,12 @@ interface Message {
   modelUsed?: string;
 }
 
-interface ChatContext {
-  title: string;
-  createdAt: number;
-  messages: Array<{ role: string; content: string; timestamp?: number }>;
-  summary?: string;
-  actionItems?: string[];
-  keyPoints?: string[];
-}
-
 interface ChatOverlayProps {
   isOpen: boolean;
   onClose: () => void;
-  chatContext: ChatContext;
+  /** Without it, the question goes to every saved session. */
+  chatId?: string;
+  title?: string;
   initialQuery?: string;
 }
 
@@ -66,19 +61,6 @@ const AssistantMessage: React.FC<{
 }> = ({ content, isStreaming, modelUsed }) => {
   const [copied, setCopied] = useState(false);
 
-  const getModelDisplayName = (modelId: string) => {
-    if (modelId.startsWith("ollama:")) {
-      return modelId.replace("ollama:", "") + " (Local)";
-    }
-    if (modelId.startsWith("gemini:")) {
-      return modelId.includes("pro") ? "Gemini Pro" : "Gemini Flash";
-    }
-    if (modelId.startsWith("groq:")) {
-      return "Groq Llama";
-    }
-    return modelId;
-  };
-
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(content);
@@ -96,14 +78,11 @@ const AssistantMessage: React.FC<{
       transition={{ duration: 0.15 }}
       className="flex flex-col items-start mb-4"
     >
-      <div className="text-text-primary text-[15px] leading-relaxed max-w-[85%]">
-        {content}
-        {isStreaming && (
-          <motion.span
-            className="inline-block w-0.5 h-4 bg-text-secondary ml-0.5 align-middle"
-            animate={{ opacity: [1, 0] }}
-            transition={{ duration: 0.5, repeat: Infinity }}
-          />
+      <div className="text-text-primary text-[15px] leading-relaxed max-w-[85%] selectable">
+        {isStreaming ? (
+          <TypingIndicator />
+        ) : (
+          <MessageRenderer msg={{ role: "assistant", content, timestamp: 0 }} />
         )}
       </div>
       <div className="flex items-center gap-3 mt-2">
@@ -133,7 +112,8 @@ const AssistantMessage: React.FC<{
 const ChatOverlay: React.FC<ChatOverlayProps> = ({
   isOpen,
   onClose,
-  chatContext,
+  chatId,
+  title,
   initialQuery = "",
 }) => {
   const [messages, setMessages] = useState<Message[]>([]);
@@ -149,15 +129,6 @@ const ChatOverlay: React.FC<ChatOverlayProps> = ({
   }, [messages]);
 
   useEffect(() => {
-    if (isOpen) {
-      setMessages([]);
-      setInputValue(initialQuery);
-      setErrorMessage(null);
-      setTimeout(() => inputRef.current?.focus(), 100);
-    }
-  }, [isOpen, initialQuery]);
-
-  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && isOpen) {
         onClose();
@@ -167,110 +138,64 @@ const ChatOverlay: React.FC<ChatOverlayProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, onClose]);
 
-  const buildContextString = useCallback((): string => {
-    const parts: string[] = [];
+  // Answers for a panel that was closed or reopened are dropped.
+  const conversationRef = useRef(0);
 
-    parts.push(`CHAT: ${chatContext.title}`);
-    parts.push(`Date: ${new Date(chatContext.createdAt).toLocaleDateString()}`);
-
-    if (chatContext.summary) {
-      parts.push(`\nSUMMARY:\n${chatContext.summary}`);
-    }
-
-    if (chatContext.keyPoints?.length) {
-      parts.push(
-        `\nKEY POINTS:\n${chatContext.keyPoints.map((p) => `- ${p}`).join("\n")}`,
-      );
-    }
-
-    if (chatContext.actionItems?.length) {
-      parts.push(
-        `\nACTION ITEMS:\n${chatContext.actionItems.map((a) => `- ${a}`).join("\n")}`,
-      );
-    }
-
-    if (chatContext.messages?.length) {
-      const recentMessages = chatContext.messages.slice(-20);
-      const messagesText = recentMessages
-        .map((m) => `[${m.role === "user" ? "User" : "AI"}]: ${m.content}`)
-        .join("\n");
-      parts.push(`\nRECENT MESSAGES:\n${messagesText}`);
-    }
-
-    return parts.join("\n");
-  }, [chatContext]);
-
-  const handleSubmit = useCallback(async () => {
-    const question = inputValue.trim();
-    if (!question || isProcessing) return;
-
-    const userMessage: Message = {
-      id: `user-${Date.now()}`,
-      role: "user",
-      content: question,
-    };
-    setMessages((prev) => [...prev, userMessage]);
-    setInputValue("");
-    setIsProcessing(true);
-    setErrorMessage(null);
-
-    const assistantMessageId = `assistant-${Date.now()}`;
-
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: assistantMessageId,
-          role: "assistant",
-          content: "",
-          isStreaming: true,
-        },
+  const submit = useCallback(
+    async (question: string, history: Message[]) => {
+      const conversation = conversationRef.current;
+      const assistantId = crypto.randomUUID();
+      setInputValue("");
+      setErrorMessage(null);
+      setIsProcessing(true);
+      setMessages([
+        ...history,
+        { id: crypto.randomUUID(), role: "user", content: question },
+        { id: assistantId, role: "assistant", content: "", isStreaming: true },
       ]);
 
-      const contextString = buildContextString();
-
-      const chatHistory = messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
-
-      const response = await window.electronAPI?.askAIAboutChat(
+      const result = await window.electronAPI.askHistory(
         question,
-        contextString,
-        chatHistory,
+        history.map(({ role, content }) => ({ role, content })),
+        chatId,
       );
-
-      if (response && response.content) {
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantMessageId
-              ? {
-                  ...msg,
-                  content: response.content,
-                  modelUsed: response.modelUsed,
-                  isStreaming: false,
-                }
-              : msg,
-          ),
-        );
-      } else {
-        setMessages((prev) =>
-          prev.filter((msg) => msg.id !== assistantMessageId),
-        );
-        setErrorMessage("Failed to get response. Please try again.");
-      }
-    } catch (error) {
-      console.error("ChatOverlay error:", error);
-      setMessages((prev) =>
-        prev.filter((msg) => msg.id !== assistantMessageId),
-      );
-      setErrorMessage("Something went wrong. Please try again.");
-    } finally {
+      if (conversation !== conversationRef.current) return;
       setIsProcessing(false);
-    }
-  }, [inputValue, isProcessing, buildContextString, messages]);
+      setMessages((prev) =>
+        result.success
+          ? prev.map((msg) =>
+              msg.id === assistantId
+                ? {
+                    ...msg,
+                    content: result.content!,
+                    modelUsed: result.modelUsed,
+                    isStreaming: false,
+                  }
+                : msg,
+            )
+          : prev.filter((msg) => msg.id !== assistantId),
+      );
+      if (!result.success) setErrorMessage(result.error!);
+    },
+    [chatId],
+  );
+
+  const handleSubmit = () => {
+    const question = inputValue.trim();
+    if (question && !isProcessing) void submit(question, messages);
+  };
+
+  useEffect(() => {
+    conversationRef.current++;
+    if (!isOpen) return;
+    setMessages([]);
+    setInputValue("");
+    setErrorMessage(null);
+    setIsProcessing(false);
+    if (initialQuery) void submit(initialQuery, []);
+    const timer = setTimeout(() => inputRef.current?.focus(), 100);
+    return () => clearTimeout(timer);
+  }, [isOpen, initialQuery, submit]);
 
   const handleInputKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" && !e.shiftKey && inputValue.trim()) {
@@ -320,16 +245,19 @@ const ChatOverlay: React.FC<ChatOverlayProps> = ({
               },
               opacity: { duration: 0.2 },
             }}
-            className="relative mx-auto w-full max-w-[680px] mb-0 bg-bg-secondary dark:bg-[#0C0C0C] rounded-t-[24px] border-t border-x border-border-subtle shadow-2xl overflow-hidden flex flex-col"
+            className="relative mx-auto w-full max-w-[680px] mb-0 bg-bg-secondary rounded-t-[24px] border-t border-x border-border-subtle shadow-2xl overflow-hidden flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between px-4 py-3 border-b border-border-subtle shrink-0">
               <div className="flex items-center gap-2">
                 <span className="text-[13px] font-medium text-text-secondary truncate max-w-[400px]">
-                  Ask about: {chatContext.title}
+                  {title ? `Ask about: ${title}` : "Ask all your sessions"}
                 </span>
               </div>
-              <button onClick={onClose} className="p-2 transition-colors group">
+              <button
+                onClick={onClose}
+                aria-label="Close"
+                className="p-2 transition-colors group">
                 <X
                   size={16}
                   className="text-text-tertiary group-hover:text-red-500 group-hover:drop-shadow-[0_0_8px_rgba(239,68,68,0.5)] transition-all duration-300"
@@ -340,7 +268,7 @@ const ChatOverlay: React.FC<ChatOverlayProps> = ({
             <div className="flex-1 overflow-y-auto px-6 py-4 pb-32 custom-scrollbar">
               {messages.length === 0 && !isProcessing && (
                 <p className="text-text-tertiary text-center py-8">
-                  Ask questions about this chat...
+                  Ask what was said, decided or promised.
                 </p>
               )}
 
@@ -356,11 +284,6 @@ const ChatOverlay: React.FC<ChatOverlayProps> = ({
                   />
                 ),
               )}
-
-              {isProcessing &&
-                messages[messages.length - 1]?.role === "user" && (
-                  <TypingIndicator />
-                )}
 
               {errorMessage && (
                 <motion.div
@@ -383,8 +306,8 @@ const ChatOverlay: React.FC<ChatOverlayProps> = ({
                   value={inputValue}
                   onChange={(e) => setInputValue(e.target.value)}
                   onKeyDown={handleInputKeyDown}
-                  placeholder="Ask about this chat..."
-                  className="w-full pl-5 pr-12 py-3 bg-[#1E1E1E]/80 backdrop-blur-[24px] backdrop-saturate-[140%] shadow-[0_8px_30px_rgb(0,0,0,0.12)] border border-white/10 rounded-full text-sm text-text-primary placeholder-text-tertiary/70 focus:outline-none transition-shadow duration-200"
+                  placeholder="Ask a question..."
+                  className="w-full pl-5 pr-12 py-3 bg-overlay-bg backdrop-blur-[24px] backdrop-saturate-[140%] shadow-[0_8px_30px_rgb(0,0,0,0.12)] border border-border-muted rounded-full text-sm text-text-primary placeholder-text-tertiary/70 focus:outline-none transition-shadow duration-200"
                 />
                 <button
                   onClick={handleSubmit}

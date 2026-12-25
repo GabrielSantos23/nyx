@@ -16,17 +16,6 @@ export const Banner = ({
 }: BannerProps) => {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isDetectable, setIsDetectable] = useState(true);
-  const [_status, setStatus] = useState("Idle");
-  const [_transcript, setTranscript] = useState<
-    Array<{ speaker: string; text: string }>
-  >([]);
-  const [_interim, setInterim] = useState("");
-  const [_isRunning, setIsRunning] = useState(false);
-  const [isPrepared, setIsPrepared] = useState(false);
-  const [preparedEvent, setPreparedEvent] = useState<any>(null);
-  const [upcomingEvents, _setUpcomingEvents] = useState<any[]>([]);
-  const [isCalendarConnected, _setIsCalendarConnected] = useState(false);
-
   const { show } = useToast();
 
   useEffect(() => {
@@ -53,15 +42,9 @@ export const Banner = ({
     await (window as any).electronAPI?.setUndetectable(!newState);
   };
 
-  const handlePrepare = (event: any) => {
-    setPreparedEvent(event);
-    setIsPrepared(true);
-  };
-
   const handleRefresh = async () => {
     try {
       setIsRefreshing(true);
-      await new Promise((resolve) => setTimeout(resolve, 1000));
       await onRefresh?.();
       show({
         title: "State Refreshed",
@@ -83,28 +66,16 @@ export const Banner = ({
   };
 
   const start = async () => {
-    setStatus("Starting...");
-    try {
-      await (window as any).electronAPI?.showOverlay();
-    } catch (err: any) {
-      setStatus("Error: " + (err.message || String(err)));
+    const result = await window.electronAPI.startMeeting();
+    if (!result.success) {
+      show({
+        title: "Could not start the session",
+        description: result.error,
+        variant: "error",
+        duration: 6000,
+      });
     }
   };
-
-  const handleStartPreparedMeeting = async () => {
-    if (!preparedEvent) return;
-    try {
-      await (window as any).electronAPI?.startMeeting();
-      setIsPrepared(false);
-    } catch (e) {
-      console.error("Failed to start prepared meeting", e);
-    }
-  };
-
-  const nextMeeting = upcomingEvents.find((e) => {
-    const diff = new Date(e.startTime).getTime() - Date.now();
-    return diff > -5 * 60000 && diff < 60 * 60000;
-  });
 
   return (
     <div className="bg-bg-elevated px-8 pt-6 pb-8 border-b border-border-subtle shrink-0">

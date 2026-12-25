@@ -1,254 +1,154 @@
-export {};
-
-interface ChatMessage {
-  role: "user" | "assistant";
-  content: string;
-  timestamp: number;
-  images?: string[];
-  thinking?: string;
-  rawContent?: string;
-}
-
-interface ChatSummary {
-  overview: string;
-  actionItems: string[];
-  keyPoints: string[];
-  generatedAt: number;
-}
-
-interface ChatFile {
-  id: string;
-  title: string;
-  createdAt: number;
-  messages: ChatMessage[];
-  summary?: ChatSummary;
-  titleGenerated?: boolean;
-}
+import type { ChatFile } from "./components/types";
+import type { TranscriptLine } from "../electron/sessionText";
+import type { AskAction } from "../electron/prompts";
 
 type ThemeMode = "system" | "light" | "dark";
 type ResolvedTheme = "light" | "dark";
+type Theme = { mode: ThemeMode; resolved: ResolvedTheme };
+type Result<T = {}> = Promise<{ success: boolean; error?: string } & Partial<T>>;
+type Listen<T> = (callback: (data: T) => void) => () => void;
+type Turn = { role: "user" | "assistant"; content: string };
 
 declare global {
+  interface NyxMode {
+    id: string;
+    name: string;
+    prompt: string;
+    files: Array<{ name: string; text: string }>;
+  }
+
+  interface NyxScreenshot {
+    path: string;
+    preview: string;
+  }
+
+  interface NyxSTTStatus {
+    engine: "deepgram" | "whisper" | "google";
+    hasGoogleCredentials: boolean;
+    hasDeepgramKey: boolean;
+    whisper: { supported: boolean; installed: boolean; progress: number | null };
+  }
+
   interface Window {
     electronAPI: {
-      startMeeting: () => Promise<{ success: boolean; error?: string }>;
-      stopMeeting: () => Promise<{
-        success: boolean;
-        error?: string;
-        transcript?: string[];
+      startMeeting: (resume?: boolean) => Result;
+      stopMeeting: () => Result;
+      getSessionState: () => Promise<{
+        isListening: boolean;
+        startedAt: number;
+        chatId: string | null;
+        transcript: TranscriptLine[];
       }>;
+      clearContext: () => Result;
+      onAssistUpdate: Listen<any>;
 
-      toggleOverlay: () => Promise<{ success: boolean; error?: string }>;
-      showOverlay: () => Promise<{ success: boolean }>;
-      hideOverlay: () => Promise<{ success: boolean }>;
+      toggleOverlay: () => Result;
+      showOverlay: () => Result;
+      hideOverlay: () => Result;
+      overlayReady: () => Promise<void>;
       isOverlayVisible: () => Promise<boolean>;
-      showLauncher: () => Promise<{ success: boolean }>;
-      updateContentDimensions: (dimensions: {
-        width: number;
-        height: number;
-      }) => Promise<{ success: boolean }>;
-      onOverlayVisibilityChanged: (
-        callback: (isVisible: boolean) => void,
-      ) => (() => void) | void;
+      onOverlayVisibilityChanged: Listen<boolean>;
+      updateContentDimensions: (size: { width: number; height: number }) => Result;
+      showLauncher: () => Result;
+      openInLauncher: (target: { settingsTab?: string; chatId?: string }) => Result;
+      onOpenInLauncher: Listen<{ settingsTab?: string; chatId?: string }>;
+      setTitleBarOverlay: (options: { color?: string; symbolColor?: string }) => Result;
+      setUndetectable: (state: boolean) => Result;
+      getUndetectable: () => Promise<boolean>;
+      onUndetectableChanged: Listen<boolean>;
 
-      askAI: (
-        prompt: string,
-        chatHistory?: { role: "user" | "assistant"; content: string }[],
-      ) => Promise<any>;
-      askAIWithContext: (transcript: string[]) => Promise<any>;
-      streamAI: (
-        prompt: string,
-        chatHistory?: { role: "user" | "assistant"; content: string }[],
-      ) => Promise<{ success: boolean; error?: string }>;
-      onStreamToken: (callback: (token: string) => void) => (() => void) | void;
-      onStreamDone: (callback: () => void) => (() => void) | void;
-      onStreamError: (callback: (error: string) => void) => (() => void) | void;
-      abortAIStream: () => Promise<{ success: boolean }>;
+      ask: (request: {
+        id: string;
+        content: string;
+        action?: AskAction;
+        imagePath?: string;
+        imageOptional?: boolean;
+        smart?: boolean;
+        history: Turn[];
+      }) => Result<{ chatId: string; modelUsed: string }>;
+      abortAI: () => Promise<void>;
+      onStreamToken: Listen<{ id: string; chunk: string }>;
+      askHistory: (
+        question: string,
+        history: Turn[],
+        chatId?: string,
+      ) => Result<{ content: string; modelUsed: string }>;
       generateSummary: (
         chatId: string,
-        title: string,
-        messages: Array<{ role: string; content: string }>,
-      ) => Promise<{
-        success: boolean;
-        summary?: {
-          overview: string;
-          actionItems: string[];
-          keyPoints: string[];
-          generatedAt: number;
-        };
-        modelUsed?: string;
-        cached?: boolean;
-        error?: string;
-      }>;
-      askAIAboutChat: (
-        question: string,
-        contextString: string,
-        history: Array<{ role: "user" | "assistant"; content: string }>,
-      ) => Promise<any>;
+        force?: boolean,
+      ) => Result<{ summary: ChatFile["summary"] }>;
+      generateChatTitle: (chatId: string) => Result<{ title: string }>;
+      generateFollowUpEmail: (chatId: string) => Result<{ email: string }>;
 
-      setGeminiApiKey: (
-        key: string,
-      ) => Promise<{ success: boolean; error?: string }>;
-      setGroqApiKey: (
-        key: string,
-      ) => Promise<{ success: boolean; error?: string }>;
-      getStoredCredentials: () => Promise<{
-        hasGeminiKey: boolean;
-        hasGroqKey: boolean;
-        googleServiceAccountPath: string | null;
-        selectedModel: string | null;
-      }>;
-
-      getTranscript: () => Promise<string[]>;
-      clearTranscript: () => Promise<{ success: boolean }>;
+      getModes: () => Promise<{ modes: NyxMode[]; activeId: string }>;
+      saveMode: (mode: NyxMode) => Result;
+      deleteMode: (id: string) => Result;
+      setActiveMode: (id: string) => Result;
+      onModesChanged: Listen<{ modes: NyxMode[]; activeId: string }>;
 
       getLanguage: () => Promise<string>;
-      setLanguage: (lang: "en-US" | "pt-BR") => Promise<{ success: boolean }>;
+      setLanguage: (lang: string) => Result;
+      getOutputLanguage: () => Promise<string>;
+      setOutputLanguage: (language: string) => Result;
+      getSTTProvider: () => Promise<"both" | "web" | "google">;
+      setSTTProvider: (provider: "both" | "web" | "google") => Result;
+      getSTTStatus: () => Promise<NyxSTTStatus>;
+      onSTTStatusChanged: Listen<NyxSTTStatus>;
+      setSTTEngine: (engine: NyxSTTStatus["engine"]) => Result;
+      setDeepgramApiKey: (key: string) => Result;
+      installWhisper: () => Result;
+      removeWhisper: () => Result;
+      saveGoogleCredentials: (json: string) => Result;
+      removeGoogleCredentials: () => Result;
 
-      getSTTProvider: () => Promise<"web" | "google">;
-      setSTTProvider: (
-        provider: "web" | "google",
-      ) => Promise<{ success: boolean }>;
-
-      saveGoogleCredentials: (
-        jsonContent: string,
-      ) => Promise<{ success: boolean; error?: string }>;
-      hasGoogleCredentials: () => Promise<boolean>;
-      removeGoogleCredentials: () => Promise<{
-        success: boolean;
-        error?: string;
-      }>;
-
-      getRecognitionLanguages: () => Promise<Record<string, any>>;
-      setRecognitionLanguage: (key: string) => Promise<{ success: boolean }>;
-
-      onAssistUpdate: (callback: (data: any) => void) => (() => void) | void;
-      saveChat: (chat: {
-        title: string;
-        transcript: string;
-        aiResponse: string;
-      }) => Promise<{ success: boolean; id?: number }>;
-      getAllChats: () => Promise<any[]>;
-      getChat: (id: number) => Promise<any>;
-      deleteChat: (id: number) => Promise<{ success: boolean }>;
-
-      createChatFile: (
-        message: ChatMessage,
-      ) => Promise<{ success: boolean; id?: string }>;
-      appendChatMessage: (
-        chatId: string,
-        message: ChatMessage,
-      ) => Promise<{ success: boolean }>;
       getAllChatFiles: () => Promise<ChatFile[]>;
       getChatFile: (id: string) => Promise<ChatFile | null>;
       deleteChatFile: (id: string) => Promise<{ success: boolean }>;
-      loadChatInOverlay: (chatId: string) => Promise<{ success: boolean }>;
-      generateChatTitle: (chatId: string) => Promise<{
-        success: boolean;
-        title?: string;
-        cached?: boolean;
-        fallback?: boolean;
-        error?: string;
-      }>;
+      loadChatInOverlay: (chatId: string) => Result;
 
-      setTitleBarOverlay: (options: {
-        color?: string;
-        symbolColor?: string;
-      }) => Promise<{ success: boolean }>;
-      setUndetectable: (state: boolean) => Promise<{ success: boolean }>;
-      getUndetectable: () => Promise<boolean>;
-      onUndetectableChanged: (
-        callback: (state: boolean) => void,
-      ) => (() => void) | void;
+      takeScreenshot: () => Result<NyxScreenshot>;
+      saveImageToDisk: (base64Data: string) => Result<NyxScreenshot>;
+      deleteScreenshot: (filePath: string) => Result;
+      onScreenshotCaptured: Listen<NyxScreenshot>;
 
-      getTheme: () => Promise<{
-        mode: ThemeMode;
-        resolved: ResolvedTheme;
-      }>;
-      setTheme: (mode: ThemeMode) => Promise<{
-        mode: ThemeMode;
-        resolved: ResolvedTheme;
-      }>;
-      onThemeChanged: (
-        callback: (theme: { mode: ThemeMode; resolved: ResolvedTheme }) => void,
-      ) => () => void;
+      getTheme: () => Promise<Theme>;
+      setTheme: (mode: ThemeMode) => Promise<Theme>;
+      onThemeChanged: Listen<Theme>;
+      getAutoLaunch: () => Promise<{ enabled: boolean; openAsHidden: boolean }>;
+      setAutoLaunch: (enabled: boolean, openAsHidden?: boolean) => Result;
 
-      getAutoLaunch: () => Promise<{
-        enabled: boolean;
-        openAsHidden: boolean;
+      setGeminiApiKey: (key: string) => Result;
+      setGroqApiKey: (key: string) => Result;
+      setClaudeApiKey: (key: string) => Result;
+      getStoredCredentials: () => Promise<{
+        hasGeminiKey: boolean;
+        hasGroqKey: boolean;
+        hasClaudeKey: boolean;
+        hasClaudeCode: boolean;
+        hasEnvGroqKey: boolean;
+        selectedModel: string | null;
       }>;
-      setAutoLaunch: (
-        enabled: boolean,
-        openAsHidden?: boolean,
-      ) => Promise<{
-        success: boolean;
-        enabled?: boolean;
-        error?: string;
-      }>;
+      onCredentialsChanged: Listen<void>;
+      setModel: (model: string) => Result;
+      getOllamaModels: () => Promise<string[]>;
+      startOllama: () => Result;
 
-      getOpenAtLogin: () => Promise<boolean>;
-      setOpenAtLogin: (enabled: boolean) => Promise<{ success: boolean }>;
+      getKeybinds: () => Promise<Record<string, string>>;
+      setKeybind: (action: string, accelerator: string) => Result;
+      resetKeybinds: () => Result;
+      suspendShortcuts: (suspended: boolean) => Result;
+      onKeybindAction: Listen<{ action: string }>;
 
       checkForUpdates: () => Promise<void>;
       getAppVersion: () => Promise<string>;
-      openReleasesPage: () => Promise<void>;
-      downloadUpdate: () => Promise<void>;
-      onUpdateChecking: (callback: () => void) => (() => void) | void;
-      onUpdateAvailable: (
-        callback: (release?: any) => void,
-      ) => (() => void) | void;
-      onUpdateNotAvailable: (callback: () => void) => (() => void) | void;
-      onUpdateError: (callback: (error: string) => void) => (() => void) | void;
-
-      getCalendarStatus: () => Promise<{
-        connected: boolean;
-        email?: string;
-      }>;
-      calendarConnect: () => Promise<{ success: boolean }>;
-      calendarDisconnect: () => Promise<{ success: boolean }>;
+      downloadUpdate: () => Result;
+      onUpdateChecking: Listen<void>;
+      onUpdateAvailable: Listen<any>;
+      onUpdateNotAvailable: Listen<void>;
+      onUpdateDownloadProgress: Listen<number>;
+      onUpdateError: Listen<string>;
 
       quitApp: () => void;
-
-      onKeybindAction: (
-        callback: (data: { action: string }) => void,
-      ) => (() => void) | void;
-
-      takeScreenshot: () => Promise<{
-        success: boolean;
-        path?: string;
-        preview?: string;
-        error?: string;
-      }>;
-      takeSelectiveScreenshot: () => Promise<{
-        success: boolean;
-        path?: string;
-        preview?: string;
-        error?: string;
-      }>;
-      saveImageToDisk: (base64Data: string) => Promise<{
-        success: boolean;
-        path?: string;
-        preview?: string;
-        error?: string;
-      }>;
-      deleteScreenshot: (
-        filePath: string,
-      ) => Promise<{ success: boolean; error?: string }>;
-      onScreenshotCaptured: (
-        callback: (data: { path: string; preview: string }) => void,
-      ) => (() => void) | void;
-      analyzeImageStream: (
-        prompt: string,
-        imagePath: string,
-        chatHistory: { role: "user" | "assistant"; content: string }[],
-      ) => Promise<{ success: boolean; error?: string }>;
-      onCredentialsChanged: (
-        callback: (creds: {
-          hasGeminiKey: boolean;
-          hasGroqKey: boolean;
-          selectedModel: string | null;
-        }) => void,
-      ) => (() => void) | void;
     };
   }
 }

@@ -157,7 +157,7 @@ const Header: React.FC<HeaderProps> = ({
           setSelectedIndex((prev) => Math.max(prev - 1, -1));
         } else if (e.key === "Enter") {
           e.preventDefault();
-          handleSelect(selectedIndex);
+          handleSelect(Math.max(selectedIndex, 0));
         }
       }
     };
@@ -289,7 +289,7 @@ const Header: React.FC<HeaderProps> = ({
                                                               selectedIndex ===
                                                               0
                                                                 ? "bg-bg-item-active"
-                                                                : "hover:bg-bg-item-hover"
+                                                                : "hover:bg-bg-item-active"
                                                             }
                                                         `}
                               onClick={() => handleSelect(0)}
@@ -299,7 +299,7 @@ const Header: React.FC<HeaderProps> = ({
                                 <Sparkles size={12} className="text-white" />
                               </div>
                               <span className="text-[13px] text-text-primary truncate">
-                                {query}
+                                Ask your sessions: {query}
                               </span>
                             </motion.button>
 
@@ -314,7 +314,7 @@ const Header: React.FC<HeaderProps> = ({
                                                               selectedIndex ===
                                                               1
                                                                 ? "bg-bg-item-active"
-                                                                : "hover:bg-bg-item-hover"
+                                                                : "hover:bg-bg-item-active"
                                                             }
                                                         `}
                               onClick={() => handleSelect(1)}
@@ -358,7 +358,7 @@ const Header: React.FC<HeaderProps> = ({
                                                                           index +
                                                                             2
                                                                             ? "bg-bg-item-active"
-                                                                            : "hover:bg-bg-item-hover"
+                                                                            : "hover:bg-bg-item-active"
                                                                         }
                                                                     `}
                                     onClick={() => handleSelect(index + 2)}

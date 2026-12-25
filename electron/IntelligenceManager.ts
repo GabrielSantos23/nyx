@@ -1,297 +1,203 @@
-import { BrowserWindow } from "electron";
-import * as path from "node:path";
-import * as fs from "node:fs";
-import { app } from "electron";
+import { MicCapture } from "./audio/MicCapture";
+import { hasWords } from "./audio/speech";
 import { SystemAudioCapture } from "./audio/SystemAudioCapture";
-import { GoogleSTT } from "./audio/GoogleSTT";
-import { BrowserMicSTT } from "./audio/WebSpeechSTT";
-import { llmHelper } from "./LLMHelper";
+import { chatFileManager } from "./db/ChatFileManager";
+import { addLine, Speaker, TranscriptLine } from "./sessionText";
+import { readSettings, STTProvider, updateSettings } from "./store";
+import { createSTT, prepareSTT } from "./stt";
+import { stopWhisper } from "./whisper";
+import { broadcast } from "./WindowHelper";
 
-type STTProvider = "web" | "google";
-
-const credentialsPath = path.join(app.getPath("userData"), "credentials.json");
-
-function loadCredentialsData(): Record<string, any> {
-  try {
-    if (fs.existsSync(credentialsPath)) {
-      return JSON.parse(fs.readFileSync(credentialsPath, "utf-8"));
-    }
-  } catch (e) {
-    console.error("Failed to load credentials:", e);
-  }
-  return {};
+interface Source {
+  speaker: Speaker;
+  capture: MicCapture | SystemAudioCapture;
+  stt: ReturnType<typeof createSTT>;
+  interim: string;
 }
 
-function saveCredentialsData(updates: Record<string, any>): void {
-  try {
-    let data: Record<string, any> = {};
-    if (fs.existsSync(credentialsPath)) {
-      data = JSON.parse(fs.readFileSync(credentialsPath, "utf-8"));
-    }
-    Object.assign(data, updates);
-    fs.writeFileSync(credentialsPath, JSON.stringify(data, null, 2));
-  } catch (e) {
-    console.error("Failed to save credentials data:", e);
-  }
+export interface SessionState {
+  isListening: boolean;
+  startedAt: number;
+  chatId: string | null;
+  transcript: TranscriptLine[];
 }
 
-function loadSTTProvider(): STTProvider {
-  const data = loadCredentialsData();
-  if (data.sttProvider === "google") return "google";
-  return "web";
-}
+class IntelligenceManager {
+  private sources: Source[] = [];
+  private startedAt = 0;
+  private chatId: string | null = null;
+  private transcript: TranscriptLine[] = [];
+  /** Lines before this one were cleared by the user and no longer go to the AI. */
+  private contextStart = 0;
+  onSessionEnd: ((chatId: string) => void) | null = null;
 
-function loadLanguage(): "en-US" | "pt-BR" {
-  const data = loadCredentialsData();
-  if (data.language === "en-US" || data.language === "pt-BR")
-    return data.language;
-  return "en-US";
-}
-
-export class IntelligenceManager {
-  private audioCapture: SystemAudioCapture | null = null;
-  private stt: GoogleSTT | BrowserMicSTT | null = null;
-  private contextWindow: string[] = [];
-  private isListening: boolean = false;
-  private initialized: boolean = false;
-  private language: "en-US" | "pt-BR" = "en-US";
-  private sttProvider: STTProvider = "web";
-  private transcriptHandler:
-    | (({ text, isFinal }: { text: string; isFinal: boolean }) => void)
-    | null = null;
-  private audioHandler: ((audio: Buffer) => void) | null = null;
-
-  constructor() {
-    console.log("IntelligenceManager constructor called");
-    this.sttProvider = loadSTTProvider();
-    this.language = loadLanguage();
-    console.log("STT provider:", this.sttProvider, "Language:", this.language);
+  get isListening(): boolean {
+    return this.sources.length > 0;
   }
 
-  private async init() {
-    if (this.initialized) return;
-    console.log("Initializing IntelligenceManager...");
-
-    if (this.sttProvider === "google") {
-      try {
-        this.audioCapture = new SystemAudioCapture();
-        console.log("SystemAudioCapture created");
-      } catch (e) {
-        console.error("Failed to create SystemAudioCapture:", e);
-        console.warn(
-          "Falling back to BrowserMicSTT (native module not available)",
-        );
-        // Native module not available (e.g. in production build)
-        // Fall back to BrowserMicSTT which captures mic audio and sends to backend
-        this.audioCapture = null;
-        this.stt = new BrowserMicSTT();
-        this.initialized = true;
-        console.log(
-          "IntelligenceManager initialized (fallback to mic capture)",
-        );
-        return;
-      }
-
-      this.stt = new GoogleSTT();
-      console.log("GoogleSTT created");
-    } else {
-      this.stt = new BrowserMicSTT();
-      console.log("BrowserMicSTT created (mic capture → backend STT)");
-    }
-
-    this.initialized = true;
-    console.log("IntelligenceManager initialized");
+  getState(): SessionState {
+    return {
+      isListening: this.isListening,
+      startedAt: this.startedAt,
+      chatId: this.chatId,
+      transcript: this.transcript,
+    };
   }
 
-  async start() {
-    console.log("Starting Intelligence Manager");
-
-    if (this.isListening) {
-      console.log("Already listening, stopping first");
-      this.stop();
-    }
-
-    this.initialized = false;
-    await this.init();
-
-    this.isListening = true;
-    this.contextWindow = [];
-
-    // If google provider was selected but native module failed, we've already
-    // fallen back to BrowserMicSTT in init(), so no need to check audioCapture here.
-
-    if (this.stt) {
-      this.transcriptHandler = ({
-        text,
-        isFinal,
-      }: {
-        text: string;
-        isFinal: boolean;
-      }) => {
-        console.log(`[${isFinal ? "FINAL" : "INTERIM"}] ${text}`);
-
-        if (isFinal) {
-          this.handleTranscription(text);
-        } else {
-          this.sendInterimUpdate(text);
-        }
-      };
-
-      this.stt.on("transcript", this.transcriptHandler);
-      this.stt.start(this.language);
-
-      this.stt.on("stopped", () => {
-        if (this.isListening) {
-          this.isListening = false;
-          this.notifyListeningState(false);
-        }
-      });
-    } else {
-      console.log("No STT client - running in simulation mode");
-    }
-
-    if (this.sttProvider === "google" && this.audioCapture) {
-      this.audioHandler = (audio: Buffer) => {
-        if (this.stt) {
-          this.stt.write(audio);
-        }
-      };
-
-      this.audioCapture.on("data", this.audioHandler);
-      try {
-        this.audioCapture.start();
-        this.notifyListeningState(true);
-        console.log("Audio capture started successfully");
-      } catch (e) {
-        console.error("Failed to start audio capture:", e);
-        if (this.stt) this.stt.stop();
-        this.isListening = false;
-        throw e;
-      }
-    } else {
-      this.notifyListeningState(true);
-      console.log("Web Speech API mode - microphone handled by browser");
-    }
+  getContext(): TranscriptLine[] {
+    return this.transcript.slice(this.contextStart);
   }
 
-  stop() {
-    console.log("Stopping Intelligence Manager");
+  /** The chat that questions and transcript lines are saved to. */
+  setChat(chatId: string | null): void {
+    this.chatId = chatId;
+    this.transcript = chatId
+      ? (chatFileManager.getChatById(chatId)?.transcript ?? [])
+      : [];
+    this.contextStart = 0;
+  }
 
+  /** Links a chat created by a typed question, keeping what was already heard. */
+  attachChat(chatId: string): void {
+    this.chatId = chatId;
+  }
+
+  start(resume = false): void {
+    if (this.isListening) return;
+    try {
+      prepareSTT();
+    } catch (e: any) {
+      this.reportError(e);
+      throw e;
+    }
+    if (!resume) this.setChat(null);
+
+    const provider = this.getSTTProvider();
+    if (provider !== "web") this.addSource("them");
+    if (provider !== "google") this.addSource("me");
     if (!this.isListening) {
-      console.log("Already stopped, skipping");
+      throw new Error("Could not capture any audio. Check Settings > Audio.");
+    }
+    this.startedAt = Date.now();
+    broadcast("assist_update", { type: "meeting_started", ...this.getState() });
+  }
+
+  private addSource(speaker: Speaker): void {
+    const source: Source = {
+      speaker,
+      capture: speaker === "me" ? new MicCapture() : new SystemAudioCapture(),
+      stt: createSTT(),
+      interim: "",
+    };
+    const { capture, stt } = source;
+    capture.on("data", (audio: Buffer) => stt.write(audio));
+    capture.on("error", (e: Error) => {
+      this.reportError(e);
+      this.removeSource(source);
+    });
+    stt.on("error", (e: Error) => this.reportError(e));
+    stt.on("stopped", () => this.removeSource(source));
+    stt.on("transcript", ({ text, isFinal }: { text: string; isFinal: boolean }) => {
+      if (isFinal) {
+        source.interim = "";
+        this.handleLine(speaker, text);
+      } else {
+        source.interim = text;
+        broadcast("assist_update", { type: "interim", speaker, text });
+      }
+    });
+
+    try {
+      capture.start();
+    } catch (e: any) {
+      // Keep going with the other source when only one fails.
+      this.reportError(e);
       return;
     }
+    stt.start(this.getLanguage());
+    this.sources.push(source);
+  }
 
-    this.isListening = false;
-
-    if (this.audioCapture) {
-      if (this.audioHandler) {
-        this.audioCapture.removeListener("data", this.audioHandler);
-        this.audioHandler = null;
-      }
-      this.audioCapture.stop();
+  private removeSource(source: Source): void {
+    if (!this.sources.includes(source)) return;
+    if (this.sources.length === 1) {
+      this.stop();
+      return;
     }
+    this.closeSource(source);
+    this.sources = this.sources.filter((s) => s !== source);
+  }
 
-    if (this.stt) {
-      if (this.transcriptHandler) {
-        this.stt.removeListener("transcript", this.transcriptHandler);
-        this.transcriptHandler = null;
-      }
-      this.stt.removeAllListeners("stopped");
-      this.stt.stop();
+  private closeSource({ capture, stt }: Source): void {
+    capture.stop();
+    capture.removeAllListeners();
+    stt.stop();
+    stt.removeAllListeners();
+  }
+
+  stop(): void {
+    if (!this.isListening) return;
+    const sources = this.sources;
+    for (const source of sources) {
+      this.closeSource(source);
+      // The last sentence may not have been confirmed yet.
+      if (hasWords(source.interim)) this.handleLine(source.speaker, source.interim);
     }
+    this.sources = [];
+    stopWhisper();
 
-    this.notifyListeningState(false);
-    console.log("Intelligence Manager stopped");
+    const chatId = this.chatId;
+    if (chatId) {
+      chatFileManager.addDuration(chatId, Date.now() - this.startedAt);
+    }
+    broadcast("assist_update", { type: "meeting_stopped", chatId });
+    if (chatId) this.onSessionEnd?.(chatId);
   }
 
-  getTranscript(): string[] {
-    return [...this.contextWindow];
+  /** Drops the current context. While listening, the session keeps being saved in full. */
+  clearContext(): void {
+    if (this.isListening) this.contextStart = this.transcript.length;
+    else this.setChat(null);
   }
 
-  clearTranscript() {
-    this.contextWindow = [];
+  getLanguage(): string {
+    return readSettings().language ?? "en-US";
   }
 
-  getLanguage(): "en-US" | "pt-BR" {
-    return this.language;
-  }
-
-  setLanguage(lang: "en-US" | "pt-BR") {
-    this.language = lang;
-    saveCredentialsData({ language: lang });
-    console.log("Language saved:", lang);
+  setLanguage(language: string): void {
+    updateSettings({ language });
   }
 
   getSTTProvider(): STTProvider {
-    return this.sttProvider;
+    return readSettings().sttProvider ?? "both";
   }
 
-  setSTTProvider(provider: STTProvider) {
-    this.sttProvider = provider;
-    saveCredentialsData({ sttProvider: provider });
-    this.initialized = false;
-    this.audioCapture = null;
-    if (this.stt && "destroy" in this.stt) {
-      (this.stt as BrowserMicSTT).destroy();
-    }
-    this.stt = null;
-    console.log("STT provider changed to:", provider);
+  setSTTProvider(sttProvider: STTProvider): void {
+    updateSettings({ sttProvider });
   }
 
-  private calculateRMS(buffer: Buffer): number {
-    let sum = 0;
-    for (let i = 0; i < buffer.length; i += 2) {
-      const sample = buffer.readInt16LE(i);
-      sum += sample * sample;
-    }
-    return Math.sqrt(sum / (buffer.length / 2)) / 32768;
+  private reportError(e: Error): void {
+    console.error("[Session]", e.message);
+    broadcast("assist_update", { type: "error", message: e.message });
   }
 
-  private sendInterimUpdate(text: string) {
-    const windows = BrowserWindow.getAllWindows();
-    windows.forEach((win) => {
-      win.webContents.send("assist_update", {
-        type: "interim",
-        text: text,
-        context: this.contextWindow,
-      });
-    });
-  }
-
-  private notifyListeningState(isListening: boolean) {
-    const windows = BrowserWindow.getAllWindows();
-    windows.forEach((win) => {
-      win.webContents.send("assist_update", {
-        type: isListening ? "meeting_started" : "meeting_stopped",
-      });
-    });
-  }
-
-  private handleTranscription(text: string) {
+  private handleLine(speaker: Speaker, text: string): void {
     const trimmed = text.trim();
     if (!trimmed) return;
+    const line = { speaker, text: trimmed, timestamp: Date.now() };
+    this.transcript = addLine(this.transcript, line);
 
-    const lastEntry = this.contextWindow[this.contextWindow.length - 1];
-    if (lastEntry === trimmed) {
-      console.log("Skipping duplicate transcription:", trimmed);
-      return;
+    // Saved line by line, so a crash loses nothing.
+    if (!this.chatId || !chatFileManager.saveTranscript(this.chatId, this.transcript)) {
+      this.chatId = chatFileManager.createSession(line);
+      chatFileManager.saveTranscript(this.chatId, this.transcript);
+      broadcast("assist_update", { type: "chat_created", chatId: this.chatId });
     }
-
-    this.contextWindow.push(trimmed);
-    if (this.contextWindow.length > 20) {
-      this.contextWindow.shift();
-    }
-
-    console.log("Transcription:", trimmed);
-
-    const windows = BrowserWindow.getAllWindows();
-    windows.forEach((win) => {
-      win.webContents.send("assist_update", {
-        type: "transcription",
-        text: trimmed,
-        context: this.contextWindow,
-      });
+    broadcast("assist_update", {
+      type: "transcription",
+      speaker,
+      chatId: this.chatId,
+      transcript: this.transcript,
     });
   }
 }

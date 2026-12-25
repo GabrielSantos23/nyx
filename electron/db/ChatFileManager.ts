@@ -1,9 +1,13 @@
 import { app } from "electron";
 import * as fs from "fs";
 import * as path from "path";
+import { screenshotHelper } from "../ScreenshotHelper";
+import { writeJsonFile } from "../store";
+import type { TranscriptLine } from "../sessionText";
 
 export interface ChatSummary {
   overview: string;
+  followUpEmail?: string;
   actionItems: string[];
   keyPoints: string[];
   generatedAt: number;
@@ -14,6 +18,9 @@ export interface ChatFile {
   title: string;
   createdAt: number;
   messages: ChatMessage[];
+  transcript?: TranscriptLine[];
+  /** Time spent listening, in ms. */
+  duration?: number;
   summary?: ChatSummary;
   titleGenerated?: boolean;
 }
@@ -41,38 +48,20 @@ export class ChatFileManager {
     }
   }
 
-  public saveChat(messages: ChatMessage[]): string | null {
-    if (messages.length === 0) return null;
-
-    const id = Date.now().toString();
-    const title = this.generateTitle(messages);
-
-    const chat: ChatFile = {
-      id,
-      title,
-      createdAt: Date.now(),
-      messages,
-    };
-
-    const filePath = this.getChatPath(id);
-    fs.writeFileSync(filePath, JSON.stringify(chat, null, 2), "utf-8");
-    return id;
-  }
-
   public appendMessage(chatId: string, message: ChatMessage): boolean {
     const chat = this.getChatById(chatId);
     if (!chat) return false;
 
     chat.messages.push(message);
-    const filePath = this.getChatPath(chatId);
-    fs.writeFileSync(filePath, JSON.stringify(chat, null, 2), "utf-8");
+    delete chat.summary;
+    this.write(chat);
     return true;
   }
 
   public createChat(firstMessage: ChatMessage): string | null {
     if (!firstMessage.content.trim()) return null;
 
-    const id = Date.now().toString();
+    const id = this.newId();
     const title = this.generateTitle([firstMessage]);
 
     const chat: ChatFile = {
@@ -82,8 +71,7 @@ export class ChatFileManager {
       messages: [firstMessage],
     };
 
-    const filePath = this.getChatPath(id);
-    fs.writeFileSync(filePath, JSON.stringify(chat, null, 2), "utf-8");
+    this.write(chat);
     return id;
   }
 
@@ -128,6 +116,8 @@ export class ChatFileManager {
     if (!fs.existsSync(filePath)) return false;
 
     try {
+      const images = this.getChatById(id)?.messages.flatMap((m) => m.images ?? []);
+      for (const image of images ?? []) screenshotHelper.deleteScreenshot(image);
       fs.unlinkSync(filePath);
       return true;
     } catch (e) {
@@ -136,16 +126,33 @@ export class ChatFileManager {
     }
   }
 
-  public updateChat(id: string, messages: ChatMessage[]): boolean {
+  public createSession(line: TranscriptLine): string {
+    const id = this.newId();
+    this.write({
+      id,
+      title: `Session ${new Date().toLocaleString([], { dateStyle: "short", timeStyle: "short" })}`,
+      createdAt: Date.now(),
+      messages: [],
+      transcript: [line],
+    });
+    return id;
+  }
+
+  public saveTranscript(id: string, transcript: TranscriptLine[]): boolean {
     const chat = this.getChatById(id);
     if (!chat) return false;
-
-    chat.messages = messages;
-    chat.title = this.generateTitle(messages);
-
-    const filePath = this.getChatPath(id);
-    fs.writeFileSync(filePath, JSON.stringify(chat, null, 2), "utf-8");
+    chat.transcript = transcript;
+    // Notes written before this line are out of date.
+    delete chat.summary;
+    this.write(chat);
     return true;
+  }
+
+  public addDuration(id: string, ms: number): void {
+    const chat = this.getChatById(id);
+    if (!chat) return;
+    chat.duration = (chat.duration ?? 0) + ms;
+    this.write(chat);
   }
 
   public updateSummary(id: string, summary: ChatSummary): boolean {
@@ -154,8 +161,7 @@ export class ChatFileManager {
 
     chat.summary = summary;
 
-    const filePath = this.getChatPath(id);
-    fs.writeFileSync(filePath, JSON.stringify(chat, null, 2), "utf-8");
+    this.write(chat);
     return true;
   }
 
@@ -166,12 +172,22 @@ export class ChatFileManager {
     chat.title = title;
     chat.titleGenerated = true;
 
-    const filePath = this.getChatPath(id);
-    fs.writeFileSync(filePath, JSON.stringify(chat, null, 2), "utf-8");
+    this.write(chat);
     return true;
   }
 
+  private newId(): string {
+    let id = Date.now();
+    while (fs.existsSync(path.join(this.chatsDir, `${id}.json`))) id++;
+    return id.toString();
+  }
+
+  private write(chat: ChatFile): void {
+    writeJsonFile(this.getChatPath(chat.id), chat);
+  }
+
   private getChatPath(id: string): string {
+    if (!/^[\w-]+$/.test(id)) throw new Error(`Invalid chat id: ${id}`);
     return path.join(this.chatsDir, `${id}.json`);
   }
 

@@ -1,6 +1,6 @@
-import React from "react";
+import React, { useState } from "react";
 import { motion } from "framer-motion";
-import { RefreshCw } from "lucide-react";
+import { Check, Copy, Mail, RefreshCw } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -8,7 +8,9 @@ interface SummaryTabProps {
   isSummaryLoading: boolean;
   summaryError: string | null;
   detailedSummary: any;
-  loadSummary: () => void;
+  loadSummary: (force?: boolean) => void;
+  writeEmail: () => Promise<string | undefined>;
+  isEmailLoading: boolean;
 }
 
 const SummaryTab: React.FC<SummaryTabProps> = ({
@@ -16,7 +18,13 @@ const SummaryTab: React.FC<SummaryTabProps> = ({
   summaryError,
   detailedSummary,
   loadSummary,
+  writeEmail,
+  isEmailLoading,
 }) => {
+  const [emailError, setEmailError] = useState<string | undefined>();
+  const [isEmailCopied, setIsEmailCopied] = useState(false);
+  const email: string | undefined = detailedSummary?.followUpEmail;
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -26,7 +34,7 @@ const SummaryTab: React.FC<SummaryTabProps> = ({
       {isSummaryLoading && (
         <div className="flex flex-col items-center justify-center py-16 gap-4">
           <RefreshCw size={24} className="animate-spin text-text-tertiary" />
-          <p className="text-sm text-text-tertiary">Generating AI summary…</p>
+          <p className="text-sm text-text-tertiary">Writing the notes…</p>
         </div>
       )}
 
@@ -34,7 +42,7 @@ const SummaryTab: React.FC<SummaryTabProps> = ({
         <div className="flex flex-col items-center justify-center py-16 gap-3">
           <p className="text-sm text-red-400">{summaryError}</p>
           <button
-            onClick={loadSummary}
+            onClick={() => loadSummary()}
             className="text-xs text-accent-primary hover:underline"
           >
             Try again
@@ -141,6 +149,53 @@ const SummaryTab: React.FC<SummaryTabProps> = ({
               </ul>
             </section>
           )}
+
+          <section className="mt-8">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-lg font-semibold text-text-primary">
+                Follow-up email
+              </h2>
+              {email && (
+                <button
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(email);
+                    setIsEmailCopied(true);
+                    setTimeout(() => setIsEmailCopied(false), 2000);
+                  }}
+                  className="flex items-center gap-2 text-xs font-medium text-text-secondary hover:text-text-primary"
+                >
+                  {isEmailCopied ? <Check size={14} /> : <Copy size={14} />}
+                  {isEmailCopied ? "Copied" : "Copy email"}
+                </button>
+              )}
+            </div>
+            {email && (
+              <p className="mb-4 p-4 rounded-xl bg-bg-item-surface text-sm text-text-secondary leading-relaxed whitespace-pre-wrap selectable">
+                {email}
+              </p>
+            )}
+            {emailError && (
+              <p role="alert" className="mb-4 text-sm text-red-400">
+                {emailError}
+              </p>
+            )}
+            <div className="flex items-center gap-3">
+              <button
+                onClick={async () => setEmailError(await writeEmail())}
+                disabled={isEmailLoading}
+                className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-bg-component hover:bg-bg-item-active text-text-primary disabled:opacity-50"
+              >
+                <Mail size={14} />
+                {isEmailLoading ? "Writing…" : email ? "Write again" : "Write email"}
+              </button>
+              <button
+                onClick={() => loadSummary(true)}
+                className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm text-text-secondary hover:text-text-primary"
+              >
+                <RefreshCw size={14} /> Redo notes
+              </button>
+            </div>
+          </section>
         </>
       )}
     </motion.div>

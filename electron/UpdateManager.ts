@@ -1,6 +1,9 @@
-import { BrowserWindow, shell, app, net } from "electron";
+import { shell, app, net } from "electron";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createHash } from "node:crypto";
+import { pipeline } from "node:stream/promises";
+import { broadcast, windowHelper } from "./WindowHelper";
 
 const GITHUB_OWNER = "GabrielSantos23";
 const GITHUB_REPO = "nyx";
@@ -13,7 +16,7 @@ export interface ReleaseInfo {
   htmlUrl: string;
   body: string;
   publishedAt: string;
-  assets?: { name: string; browser_download_url: string }[];
+  assets?: { name: string; browser_download_url: string; digest?: string }[];
 }
 
 function compareSemver(a: string, b: string): number {
@@ -29,29 +32,32 @@ function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-function broadcastToAllWindows(channel: string, ...args: any[]) {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) {
-      win.webContents.send(channel, ...args);
-    }
+/** Checks the installer against the SHA-256 that GitHub publishes for it. */
+async function verifyDigest(filePath: string, digest?: string): Promise<void> {
+  if (!digest?.startsWith("sha256:")) return;
+  const hash = createHash("sha256");
+  await pipeline(fs.createReadStream(filePath), hash);
+  if (`sha256:${hash.digest("hex")}` !== digest) {
+    throw new Error("The downloaded update is corrupted. Try again.");
   }
 }
 
 class UpdateManager {
   private latestRelease: ReleaseInfo | null = null;
+  private isDownloading = false;
 
   getAppVersion(): string {
     return app.getVersion();
   }
 
   async checkForUpdates(): Promise<void> {
-    broadcastToAllWindows("update-checking");
+    broadcast("update-checking");
 
     try {
       const release = await this.fetchLatestRelease();
 
       if (!release) {
-        broadcastToAllWindows("update-not-available");
+        broadcast("update-not-available");
         return;
       }
 
@@ -64,13 +70,13 @@ class UpdateManager {
       );
 
       if (compareSemver(remoteVersion, currentVersion) > 0) {
-        broadcastToAllWindows("update-available", release);
+        broadcast("update-available", release);
       } else {
-        broadcastToAllWindows("update-not-available");
+        broadcast("update-not-available");
       }
     } catch (error: any) {
       console.error("[UpdateManager] Check failed:", error);
-      broadcastToAllWindows(
+      broadcast(
         "update-error",
         error.message || "Failed to check for updates",
       );
@@ -89,55 +95,42 @@ class UpdateManager {
       return;
     }
 
-    const downloadUrl = exeAsset.browser_download_url;
-    const tempPath = path.join(app.getPath("temp"), exeAsset.name);
+    const win = windowHelper.launcherWindow;
+    if (!win || this.isDownloading) return;
+    this.isDownloading = true;
 
-    if (fs.existsSync(tempPath)) {
-      shell.openPath(tempPath);
-      setTimeout(() => app.quit(), 1000);
-      return;
-    }
+    // Never reuse a file from an earlier attempt: it may be incomplete.
+    const tempPath = path.join(app.getPath("temp"), path.basename(exeAsset.name));
+    fs.rmSync(tempPath, { force: true });
 
-    const win = BrowserWindow.getAllWindows()[0];
-    if (win) {
-      win.webContents.session.once(
-        "will-download",
-        (event, item, webContents) => {
-          item.setSavePath(tempPath);
-          broadcastToAllWindows("update-download-started");
+    win.webContents.session.once("will-download", (_event, item) => {
+      item.setSavePath(tempPath);
+      broadcast("update-download-progress", 0);
 
-          item.on("updated", (event, state) => {
-            if (state === "progressing" && !item.isPaused()) {
-              const rect = Math.floor(
-                (item.getReceivedBytes() / item.getTotalBytes()) * 100,
-              );
-              broadcastToAllWindows("update-download-progress", rect);
-            }
-          });
+      item.on("updated", (_event, state) => {
+        if (state === "progressing" && !item.isPaused() && item.getTotalBytes()) {
+          broadcast(
+            "update-download-progress",
+            Math.floor((item.getReceivedBytes() / item.getTotalBytes()) * 100),
+          );
+        }
+      });
 
-          item.once("done", (event, state) => {
-            if (state === "completed") {
-              shell.openPath(tempPath);
-              setTimeout(() => app.quit(), 1000);
-            } else {
-              broadcastToAllWindows(
-                "update-error",
-                `Download failed: ${state}`,
-              );
-            }
-          });
-        },
-      );
-      win.webContents.downloadURL(downloadUrl);
-    }
-  }
-
-  /**
-   * Open the GitHub releases page in the default browser.
-   * If a specific release was found, open that release page directly.
-   */
-  openReleasesPage(): void {
-    this.downloadAndInstallUpdate();
+      item.once("done", async (_event, state) => {
+        this.isDownloading = false;
+        try {
+          if (state !== "completed") throw new Error(`Download failed: ${state}`);
+          await verifyDigest(tempPath, exeAsset.digest);
+          const error = await shell.openPath(tempPath);
+          if (error) throw new Error(error);
+          setTimeout(() => app.quit(), 1000);
+        } catch (e: any) {
+          fs.rmSync(tempPath, { force: true });
+          broadcast("update-error", e.message);
+        }
+      });
+    });
+    win.webContents.downloadURL(exeAsset.browser_download_url);
   }
 
   /**

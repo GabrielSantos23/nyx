@@ -12,14 +12,10 @@ import { ChatDetailsProps } from "../types";
 
 import SummaryTab from "./SummaryTab";
 import TranscriptTab from "./TranscriptTab";
-import UsageTab from "./UsageTab";
+import QuestionsTab from "./QuestionsTab";
+import { formatTranscript } from "../../../electron/sessionText";
 
-import {
-  formatTime,
-  getModelDisplayName,
-  generateMockTranscript,
-  generateMockUsage,
-} from "./utils";
+import { formatDuration, getModelDisplayName } from "./utils";
 
 const ChatDetails: React.FC<ChatDetailsProps> = ({
   chat,
@@ -28,29 +24,32 @@ const ChatDetails: React.FC<ChatDetailsProps> = ({
   onOpenOverlay,
 }) => {
   const [activeTab, setActiveTab] = useState<
-    "summary" | "transcript" | "usage"
+    "summary" | "transcript" | "questions"
   >("summary");
   const [query, setQuery] = useState("");
   const [isCopied, setIsCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [currentChat, setCurrentChat] = useState(chat);
-  const [expandedThinking, setExpandedThinking] = useState<
-    Record<string, boolean>
-  >({});
 
   const [detailedSummary, setDetailedSummary] = useState<any>(null);
   const [isSummaryLoading, setIsSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [isEmailLoading, setIsEmailLoading] = useState(false);
   const summaryRequestedRef = useRef<string | null>(null);
 
   useEffect(() => {
     setCurrentChat(chat);
-    if (chat.summary) {
+    // Older versions saved a failed attempt as if it were the notes.
+    if (
+      chat.summary?.overview &&
+      !chat.summary.overview.startsWith("No Groq API key available")
+    ) {
       setDetailedSummary({
         overview: chat.summary.overview || "",
+        followUpEmail: chat.summary.followUpEmail,
         actionItems: chat.summary.actionItems || [],
         keyPoints: chat.summary.keyPoints || [],
-        actionItemsTitle: "Action Items",
+        actionItemsTitle: "Next Steps",
         keyPointsTitle: "Key Points",
       });
       summaryRequestedRef.current = chat.id;
@@ -64,7 +63,6 @@ const ChatDetails: React.FC<ChatDetailsProps> = ({
   const refreshChat = async () => {
     setIsRefreshing(true);
     try {
-      // @ts-ignore
       const updatedChat = await window.electronAPI?.getChatFile(chat.id);
       if (updatedChat) {
         setCurrentChat(updatedChat);
@@ -85,19 +83,14 @@ const ChatDetails: React.FC<ChatDetailsProps> = ({
     ),
   ];
 
-  const loadSummary = async () => {
-    if ((currentChat.messages || []).length === 0) return;
+  const loadSummary = async (force = false) => {
+    if (!currentChat.messages?.length && !currentChat.transcript?.length) return;
     setIsSummaryLoading(true);
     setSummaryError(null);
     try {
-      // @ts-ignore
-      const result = await window.electronAPI?.generateSummary(
+      const result = await window.electronAPI.generateSummary(
         currentChat.id,
-        currentChat.title,
-        (currentChat.messages || []).map((m) => ({
-          role: m.role,
-          content: m.content,
-        })),
+        force,
       );
       if (result?.success && result.summary) {
         const newSummary = { ...result.summary, generatedAt: Date.now() };
@@ -105,7 +98,7 @@ const ChatDetails: React.FC<ChatDetailsProps> = ({
           overview: newSummary.overview || "",
           actionItems: newSummary.actionItems || [],
           keyPoints: newSummary.keyPoints || [],
-          actionItemsTitle: "Action Items",
+          actionItemsTitle: "Next Steps",
           keyPointsTitle: "Key Points",
         });
         summaryRequestedRef.current = currentChat.id;
@@ -136,8 +129,30 @@ const ChatDetails: React.FC<ChatDetailsProps> = ({
     }
   }, [activeTab, currentChat.id, detailedSummary, isSummaryLoading]);
 
-  const mockTranscript = generateMockTranscript(currentChat.messages || []);
-  const mockUsage = generateMockUsage(currentChat.messages || []);
+  const writeEmail = async () => {
+    setIsEmailLoading(true);
+    const result = await window.electronAPI.generateFollowUpEmail(currentChat.id);
+    setIsEmailLoading(false);
+    if (result.email) {
+      setDetailedSummary((prev: any) => ({ ...prev, followUpEmail: result.email }));
+      setCurrentChat((prev) => ({
+        ...prev,
+        summary: prev.summary && { ...prev.summary, followUpEmail: result.email },
+      }));
+    }
+    return result.error;
+  };
+
+  // Notes for a session that just ended are written in the background.
+  useEffect(
+    () =>
+      window.electronAPI.onAssistUpdate(async (data) => {
+        if (data.type !== "chat_updated" || data.chatId !== currentChat.id) return;
+        const updated = await window.electronAPI.getChatFile(currentChat.id);
+        if (updated) onUpdate?.(updated);
+      }),
+    [currentChat.id, onUpdate],
+  );
 
   const handleCopy = async () => {
     let textToCopy = "";
@@ -150,22 +165,17 @@ Date: ${new Date(currentChat.createdAt).toLocaleDateString()}
 OVERVIEW:
 ${detailedSummary?.overview || ""}
 
-ACTION ITEMS:
+NEXT STEPS:
 ${detailedSummary?.actionItems?.map((item: string) => `- ${item}`).join("\n") || "None"}
 
 KEY POINTS:
 ${detailedSummary?.keyPoints?.map((item: string) => `- ${item}`).join("\n") || "None"}
       `.trim();
     } else if (activeTab === "transcript") {
-      textToCopy = mockTranscript
-        .map(
-          (t) =>
-            `[${formatTime(t.timestamp)}] ${t.speaker === "user" ? "Me" : "AI"}: ${t.text}`,
-        )
-        .join("\n");
-    } else if (activeTab === "usage") {
-      textToCopy = mockUsage
-        .map((u) => `Q: ${u.question || ""}\nA: ${u.answer || ""}`)
+      textToCopy = formatTranscript(currentChat.transcript ?? []);
+    } else {
+      textToCopy = (currentChat.messages || [])
+        .map((m) => `${m.role === "user" ? "Q" : "A"}: ${m.content}`)
         .join("\n\n");
     }
 
@@ -211,6 +221,8 @@ ${detailedSummary?.keyPoints?.map((item: string) => `- ${item}`).join("\n") || "
                   month: "short",
                   day: "numeric",
                 })}
+                {!!currentChat.duration &&
+                  ` · Duration ${formatDuration(currentChat.duration)}`}
               </div>
               <h1 className="text-3xl font-bold text-text-primary tracking-tight">
                 {currentChat.title}
@@ -246,7 +258,7 @@ ${detailedSummary?.keyPoints?.map((item: string) => `- ${item}`).join("\n") || "
 
           <div className="flex items-center justify-between mb-8">
             <div className="bg-bg-component p-1 rounded-xl inline-flex items-center gap-0.5 border border-border-subtle">
-              {["summary", "transcript", "usage"].map((tab) => (
+              {["summary", "transcript", "questions"].map((tab) => (
                 <button
                   key={tab}
                   onClick={() => setActiveTab(tab as typeof activeTab)}
@@ -287,7 +299,7 @@ ${detailedSummary?.keyPoints?.map((item: string) => `- ${item}`).join("\n") || "
                   ? "Copy full summary"
                   : activeTab === "transcript"
                     ? "Copy full transcript"
-                    : "Copy usage"}
+                    : "Copy questions"}
             </button>
           </div>
 
@@ -298,22 +310,15 @@ ${detailedSummary?.keyPoints?.map((item: string) => `- ${item}`).join("\n") || "
                 summaryError={summaryError}
                 detailedSummary={detailedSummary}
                 loadSummary={loadSummary}
+                writeEmail={writeEmail}
+                isEmailLoading={isEmailLoading}
               />
             )}
             {activeTab === "transcript" && (
-              <TranscriptTab
-                mockTranscript={mockTranscript}
-                expandedThinking={expandedThinking}
-                setExpandedThinking={setExpandedThinking}
-              />
+              <TranscriptTab lines={currentChat.transcript ?? []} />
             )}
-            {activeTab === "usage" && (
-              <UsageTab
-                mockUsage={mockUsage}
-                currentChat={currentChat}
-                expandedThinking={expandedThinking}
-                setExpandedThinking={setExpandedThinking}
-              />
+            {activeTab === "questions" && (
+              <QuestionsTab messages={currentChat.messages || []} />
             )}
           </div>
         </motion.div>
@@ -321,12 +326,16 @@ ${detailedSummary?.keyPoints?.map((item: string) => `- ${item}`).join("\n") || "
 
       <div className="absolute bottom-0 left-0 right-0 p-6 flex flex-col items-center gap-3 pointer-events-none z-20">
         <button
-          // @ts-ignore
-          onClick={() => window.electronAPI?.loadChatInOverlay(currentChat.id)}
+          onClick={async () => {
+            await window.electronAPI.loadChatInOverlay(currentChat.id);
+            if (currentChat.transcript?.length) {
+              await window.electronAPI.startMeeting(true);
+            }
+          }}
           className="pointer-events-auto flex items-center gap-2 px-4 py-2 bg-accent-primary text-white rounded-full text-sm font-medium hover:bg-accent-primary/80 transition-colors shadow-lg"
         >
           <MessageSquare size={16} />
-          Continue Chat
+          {currentChat.transcript?.length ? "Resume session" : "Continue chat"}
         </button>
         <div className="w-full max-w-[440px] relative group pointer-events-auto">
           <input
@@ -334,7 +343,7 @@ ${detailedSummary?.keyPoints?.map((item: string) => `- ${item}`).join("\n") || "
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleInputKeyDown}
-            placeholder="Ask about this chat..."
+            placeholder="Ask about this session..."
             className="w-full pl-5 pr-12 py-3 bg-overlay-bg backdrop-blur-[24px] backdrop-saturate-[140%] shadow-[0_8px_30px_rgb(0,0,0,0.12)] border border-border-subtle rounded-full text-sm text-text-primary placeholder-text-tertiary/70 focus:outline-none transition-shadow duration-200"
           />
           <button

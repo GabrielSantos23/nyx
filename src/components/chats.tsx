@@ -9,6 +9,8 @@ import {
 } from "lucide-react";
 import { ChatFile } from "./types";
 import { useElectron } from "@/hooks/useElectron";
+import { chatToText } from "../../electron/sessionText";
+import { formatDuration } from "./ChatDetails/utils";
 
 function formatTime(dateStr: string): string {
   const date = new Date(dateStr);
@@ -54,14 +56,8 @@ function groupChatsByDate(chats: ChatFile[]): Record<string, ChatFile[]> {
   return groups;
 }
 
-function generateChatPDF(chat: ChatFile): void {
-  const content = `
-Chat: ${chat.title}
-Date: ${new Date(chat.createdAt).toLocaleString()}
-
-Messages:
-${chat.messages.map((m) => `[${m.role}]: ${m.content}`).join("\n\n")}
-  `.trim();
+function exportChat(chat: ChatFile): void {
+  const content = chatToText(chat, Infinity);
 
   const blob = new Blob([content], { type: "text/plain" });
   const url = URL.createObjectURL(blob);
@@ -77,9 +73,18 @@ ${chat.messages.map((m) => `[${m.role}]: ${m.content}`).join("\n\n")}
 interface ChatsProps {
   onOpenChat?: (chat: ChatFile) => void;
   refreshKey?: number;
+  searchQuery?: string;
+  matches?: (chat: ChatFile) => boolean;
+  onClearSearch?: () => void;
 }
 
-export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
+export default function Chats({
+  onOpenChat,
+  refreshKey,
+  searchQuery,
+  matches,
+  onClearSearch,
+}: ChatsProps) {
   const [chats, setChats] = useState<ChatFile[]>([]);
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
   const [menuEntered, setMenuEntered] = useState(false);
@@ -90,6 +95,9 @@ export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
   const electron = useElectron();
   const titleQueueRef = useRef<string[]>([]);
   const isProcessingQueueRef = useRef(false);
+
+  // One attempt per chat, so a missing API key does not retry on every refresh.
+  const titleAttemptsRef = useRef(new Set<string>());
 
   const processNextInQueue = useCallback(async () => {
     if (isProcessingQueueRef.current) return;
@@ -132,16 +140,17 @@ export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
   const enqueueTitleGeneration = useCallback(
     (chatList: ChatFile[]) => {
       const needsTitle = chatList.filter(
-        (c) => !c.titleGenerated && c.messages.length > 0,
+        (c) =>
+          !c.titleGenerated &&
+          c.messages.length > 0 &&
+          !titleAttemptsRef.current.has(c.id),
       );
 
       if (needsTitle.length === 0) return;
 
-      const currentQueue = new Set(titleQueueRef.current);
       for (const chat of needsTitle) {
-        if (!currentQueue.has(chat.id)) {
-          titleQueueRef.current.push(chat.id);
-        }
+        titleAttemptsRef.current.add(chat.id);
+        titleQueueRef.current.push(chat.id);
       }
 
       processNextInQueue();
@@ -150,7 +159,6 @@ export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
   );
 
   const loadChats = useCallback(async () => {
-    setIsLoading(true);
     try {
       const savedChats = await window.electronAPI?.getAllChatFiles();
       setChats(savedChats || []);
@@ -173,7 +181,7 @@ export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
     init();
 
     const handler = (data: { type: string; chatId?: string }) => {
-      if (data.type === "chat_deleted" || data.type === "chat_created") {
+      if (["chat_deleted", "chat_created", "chat_updated"].includes(data.type)) {
         loadChats();
       }
     };
@@ -197,7 +205,11 @@ export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
     }
   }, [refreshKey, loadChats, enqueueTitleGeneration]);
 
-  const groupedChats = useMemo(() => groupChatsByDate(chats), [chats]);
+  const groupedChats = useMemo(
+    () => groupChatsByDate(searchQuery && matches ? chats.filter(matches) : chats),
+    // `matches` only depends on the query.
+    [chats, searchQuery],
+  );
   const sortedGroups = useMemo(() => Object.keys(groupedChats), [groupedChats]);
 
   const handleOpenChat = useCallback(
@@ -224,13 +236,13 @@ export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
     try {
       const fullChat = await window.electronAPI?.getChatFile(chat.id);
       if (fullChat) {
-        generateChatPDF(fullChat);
+        exportChat(fullChat);
       } else {
-        generateChatPDF(chat);
+        exportChat(chat);
       }
     } catch (e) {
       console.error("Failed to export chat", e);
-      generateChatPDF(chat);
+      exportChat(chat);
     }
   }, []);
 
@@ -255,6 +267,20 @@ export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
     <main className="flex-1 overflow-y-auto custom-scrollbar bg-bg-primary">
       <section className="px-8 py-8 min-h-full">
         <div className="max-w-4xl mx-auto space-y-8">
+          {searchQuery && (
+            <div className="flex items-center gap-3 text-sm text-text-secondary">
+              <span>
+                {sortedGroups.length ? "Results" : "No results"} for "
+                {searchQuery}"
+              </span>
+              <button
+                onClick={onClearSearch}
+                className="text-accent-primary hover:underline"
+              >
+                Clear search
+              </button>
+            </div>
+          )}
           {sortedGroups.map((label) => (
             <section key={label}>
               <h3 className="text-[13px] font-medium text-text-secondary/50 mb-3 pl-1">
@@ -283,8 +309,10 @@ export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
                       </div>
 
                       <div className="flex items-center gap-4">
-                        <span className="relative z-10 bg-bg-card text-text-tertiary text-[9px] px-1.5 py-0.5 rounded-full font-medium min-w-[35px] text-center tracking-wide">
-                          {chat.messages.length} msgs
+                        <span className="relative z-10 bg-bg-card text-text-tertiary text-[11px] px-2 py-0.5 rounded-full font-medium min-w-[35px] text-center tracking-wide">
+                          {chat.transcript?.length
+                            ? formatDuration(chat.duration ?? 0)
+                            : `${chat.messages.length} msgs`}
                         </span>
 
                         <span className="text-[13px] text-text-primary font-medium min-w-[60px] text-right transition-all duration-200 ease-out group-hover:opacity-0 group-hover:translate-x-2 delayed-hover-exit">
@@ -294,6 +322,7 @@ export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
 
                       <div className="absolute right-3 top-1/2 -translate-y-1/2 opacity-0 translate-x-4 transition-all duration-300 ease-out group-hover:opacity-100 group-hover:translate-x-0">
                         <button
+                          aria-label="More options"
                           className="p-1.5 text-text-secondary hover:text-text-primary transition-colors"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -348,7 +377,7 @@ export default function Chats({ onOpenChat, refreshKey }: ChatsProps) {
 
           {chats.length === 0 && (
             <div className="p-4 text-text-tertiary text-sm">
-              No saved chats yet.
+              No sessions yet. Click Start Nyx to record your first one.
             </div>
           )}
         </div>

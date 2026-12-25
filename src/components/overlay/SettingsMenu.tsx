@@ -7,7 +7,9 @@ import {
   Ghost,
   MessageSquare,
   Camera,
+  Layers,
 } from "lucide-react";
+import { keyLabels } from "@/lib/keys";
 
 interface SettingsMenuProps {
   isSettingsOpen: boolean;
@@ -15,10 +17,14 @@ interface SettingsMenuProps {
   isDetectable: boolean;
   toggleDetectable: () => void;
   setIsSettingsOpen: (isOpen: boolean) => void;
+  keybinds: Record<string, string>;
+  /** Opens over the chat instead of below it, where the screen may end. */
+  openUp: boolean;
 }
 
-const mockSettingsOptions = [
+const settingsOptions = [
   { id: "general", label: "General", icon: Monitor },
+  { id: "modes", label: "Modes", icon: Layers },
   { id: "audio", label: "Audio", icon: Mic },
   { id: "keybinds", label: "Keybinds", icon: Keyboard },
   { id: "about", label: "About", icon: Info },
@@ -30,18 +36,23 @@ const SettingsMenu: React.FC<SettingsMenuProps> = ({
   isDetectable,
   toggleDetectable,
   setIsSettingsOpen,
+  keybinds,
+  openUp,
 }) => {
   if (!isSettingsOpen) return null;
 
   return (
     <div
       ref={settingsDropdownRef}
-      className="w-48 bg-[#1E1E1E]/95 backdrop-blur-xl border border-white/10 rounded-xl shadow-2xl shadow-black/50 overflow-hidden animate-fade-in"
-      style={{ marginTop: "8px" }}
+      className={`w-48 bg-[#1E1E1E] border border-white/10 rounded-xl shadow-2xl shadow-black/50 overflow-hidden animate-fade-in ${
+        openUp ? "absolute left-3 bottom-[60px] z-50" : "mt-2"
+      }`}
     >
       <div className="p-2">
         <button
           onClick={toggleDetectable}
+          role="switch"
+          aria-checked={!isDetectable}
           className="w-full flex items-center justify-between px-2 py-1.5 text-[12px] text-slate-300 hover:text-white hover:bg-white/5 rounded-lg transition-colors"
         >
           <div className="flex items-center gap-2">
@@ -79,10 +90,13 @@ const SettingsMenu: React.FC<SettingsMenuProps> = ({
           </div>
         </button>
 
-        {mockSettingsOptions.map((option) => (
+        {settingsOptions.map((option) => (
           <button
             key={option.id}
-            onClick={() => setIsSettingsOpen(false)}
+            onClick={() => {
+              setIsSettingsOpen(false);
+              window.electronAPI.openInLauncher({ settingsTab: option.id });
+            }}
             className="w-full flex items-center gap-2 px-2 py-1.5 text-[12px] text-slate-300 hover:text-white hover:bg-white/5 rounded-lg transition-colors"
           >
             <option.icon size={14} className="text-slate-500" />
@@ -93,34 +107,30 @@ const SettingsMenu: React.FC<SettingsMenuProps> = ({
         <div className="my-2 h-px bg-white/5" />
 
         <div className="space-y-1">
-          <div className="w-full flex items-center justify-between px-2 py-1.5 text-[12px] text-slate-400 rounded-lg cursor-default">
-            <div className="flex items-center gap-2">
-              <MessageSquare size={14} className="text-slate-500" />
-              <span>Show/Hide</span>
+          {[
+            { action: "toggle", label: "Show/Hide", icon: MessageSquare },
+            { action: "screenshot", label: "Screenshot", icon: Camera },
+          ].map(({ action, label, icon: Icon }) => (
+            <div
+              key={action}
+              className="w-full flex items-center justify-between px-2 py-1.5 text-[12px] text-slate-400"
+            >
+              <div className="flex items-center gap-2">
+                <Icon size={14} className="text-slate-500" />
+                <span>{label}</span>
+              </div>
+              <div className="flex items-center gap-1">
+                {keyLabels(keybinds[action] ?? "").map((key) => (
+                  <kbd
+                    key={key}
+                    className="px-1.5 py-0.5 text-[10px] bg-white/5 border border-white/10 rounded text-slate-400"
+                  >
+                    {key}
+                  </kbd>
+                ))}
+              </div>
             </div>
-            <div className="flex items-center gap-1">
-              <kbd className="px-1.5 py-0.5 text-[10px] bg-white/5 border border-white/10 rounded text-slate-400">
-                ⌘
-              </kbd>
-              <kbd className="px-1.5 py-0.5 text-[10px] bg-white/5 border border-white/10 rounded text-slate-400">
-                B
-              </kbd>
-            </div>
-          </div>
-          <div className="w-full flex items-center justify-between px-2 py-1.5 text-[12px] text-slate-400 rounded-lg cursor-default">
-            <div className="flex items-center gap-2">
-              <Camera size={14} className="text-slate-500" />
-              <span>Screenshot</span>
-            </div>
-            <div className="flex items-center gap-1">
-              <kbd className="px-1.5 py-0.5 text-[10px] bg-white/5 border border-white/10 rounded text-slate-400">
-                ⌘
-              </kbd>
-              <kbd className="px-1.5 py-0.5 text-[10px] bg-white/5 border border-white/10 rounded text-slate-400">
-                H
-              </kbd>
-            </div>
-          </div>
+          ))}
         </div>
       </div>
     </div>

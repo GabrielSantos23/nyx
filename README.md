@@ -2,7 +2,7 @@
 
 **Assistente de Desktop Híbrido: O poder da nuvem com a privacidade do local.**
 
-O Nyx é um assistente de IA moderno que une modelos de IA locais (**Ollama**) e em nuvem (**Gemini**) em uma interface nativa fluida. Construído com a stack **Electron + React + Rust**, ele oferece baixa latência no processamento de áudio e uma experiência de overlay que não interrompe seu fluxo de trabalho.
+O Nyx é um assistente de IA moderno que une modelos de IA locais (**Ollama**) e em nuvem (**Groq**, **Gemini** e **Claude**) em uma interface nativa fluida. Construído com a stack **Electron + React + Rust**, ele oferece baixa latência no processamento de áudio e uma experiência de overlay que não interrompe seu fluxo de trabalho.
 
 ## Demo
 
@@ -23,9 +23,28 @@ _The privacy-first AI assistant for meetings._
 
 [![Download for Windows](https://img.shields.io/badge/Download_for-Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/GabrielSantos23/nyx/releases/latest)
 
+## O que ele faz
+
+**Durante a conversa (overlay)**
+
+- **Sessão com microfone e áudio do sistema ao mesmo tempo**: a transcrição separa o que você disse (`Me`) do que os outros disseram (`Them`).
+- **Ações rápidas**: o que dizer agora, perguntas de acompanhamento, checagem de fatos, com quem estou falando e resumo.
+- **Perguntas detectadas**: as perguntas feitas a você aparecem na hora; um clique gera a resposta.
+- **`Ctrl + Enter`**: lê a tela e a conversa e ajuda com o que você precisa.
+- **Auto answer**: responde sozinho a tudo que o outro lado disser, sem tocar no teclado (ideal para entrevistas).
+- **Smart mode**: respostas mais pensadas, um pouco mais lentas.
+- **Modos**: instruções e arquivos de texto próprios para cada tipo de conversa (entrevista, vendas, reunião, suporte, aula ou os seus).
+- **Undetectable**: o Nyx some do compartilhamento de tela e da barra de tarefas.
+
+**Depois da conversa (painel)**
+
+- Notas com resumo, pontos principais e próximos passos, escritas quando a sessão termina.
+- Transcrição completa, e-mail de follow-up e opção de retomar a sessão.
+- Perguntas sobre uma sessão ou sobre todas elas, pela busca do topo.
+
 ## Como funciona?
 
-- **IA Híbrida**: Escolha entre privacidade total com **Llama 3/Mistral** via Ollama ou raciocínio com **Google Gemini**.
+- **IA Híbrida**: Escolha entre privacidade total com **Llama 3/Mistral** via Ollama ou modelos na nuvem com **Groq**, **Google Gemini** e **Claude** (chave em [platform.claude.com](https://platform.claude.com/settings/keys) ou, só para uso pessoal, o seu plano do Claude pelo Claude Code instalado no PC). Com um modelo local, perguntas, prints e notas nunca vão para a nuvem (para a transcrição também ficar no PC, escolha o Whisper local).
 - **Transcrição de Áudio em Rust e em tempo real** : Captura de áudio de alta performance via módulo nativo (`nyx-audio`) para garantir que o sistema não trave.
 - **Overlay UI**: Pressione um atalho e acesse a janela flutuante (`/overlay`) instantaneamente sobre qualquer app.
 - **Arquitetura separada**: Backend Node.js isolado para gerenciar WebSockets e chaves de API, mantendo o processo do Electron leve e seguro.
@@ -34,9 +53,9 @@ _The privacy-first AI assistant for meetings._
 
 O sistema de transcrição foi feito para ter **baixa latência** e **máxima segurança**. Diferente de implementações simples que rodam no frontend, esse app usa uma arquitetura de três camadas:
 
-1.  **Captura Nativa (Rust)**: O módulo `nyx-audio` acessa diretamente o driver de áudio do sistema (WASAPI no Windows) para capturar o som do microfone sem gargalos de performance.
-2.  **Streaming de audio**: O áudio é enviado via WebSocket para um **Backend Local (Node.js)** isolado.
-3.  **Processamento Nuvem**: O backend gerencia as credenciais do **Google Cloud Speech-to-Text** e realiza o streaming para obter a transcrição em tempo real.
+1.  **Captura Nativa (Rust)**: O módulo `nyx-audio` acessa diretamente o driver de áudio do sistema (WASAPI no Windows) para capturar o áudio do sistema sem gargalos de performance. O microfone é capturado em uma janela oculta.
+2.  **Streaming de audio**: O processo principal envia o áudio para o motor escolhido. O Google passa por um **Backend Local (Node.js)** isolado.
+3.  **Reconhecimento**: **Deepgram** ou **Google Cloud** em tempo real, ou **Whisper** (whisper.cpp) rodando no próprio computador.
 
 para que as **chaves de API nunca sejam expostas** no frontend e que o processamento pesado de áudio não trave a interface do usuário.
 
@@ -45,13 +64,13 @@ para que as **chaves de API nunca sejam expostas** no frontend e que o processam
 - **Frontend**: React (Vite), TailwindCSS, Framer Motion.
 - **Shell**: Electron (IPC para comunicação).
 - **Core Nativo**: Rust (captura de áudio).
-- **Database**: SQLite (`better-sqlite3`) para banco de dados local.
+- **Dados**: sessões em arquivos JSON locais; chaves de API criptografadas pelo sistema operacional.
 
 ---
 
 ## Atalhos de Teclado (Keybindings)
 
-O app tem como ser controlado por atalhos de teclado.
+Todos podem ser trocados em **Settings > Keybinds**. Fora os dois primeiros, só funcionam com o overlay visível.
 
 ### Gerais
 
@@ -59,8 +78,8 @@ O app tem como ser controlado por atalhos de teclado.
 | :------------------------ | :---------------------: | :-------------: |
 | **Alternar Visibilidade** |       `Ctrl + B`        |     `⌘ + B`     |
 | **Mostrar/Centralizar**   | `Ctrl + Shift + Espaço` | `⌘ + ⇧ + Space` |
-| **Processar Screenshot**  |     `Ctrl + Enter`      |   `⌘ + Enter`   |
-| **Resetar / Cancelar**    |       `Ctrl + R`        |     `⌘ + R`     |
+| **Ajuda com a tela**      |     `Ctrl + Enter`      |   `⌘ + Enter`   |
+| **Nova conversa**         |       `Ctrl + R`        |     `⌘ + R`     |
 | **Tirar Screenshot**      |       `Ctrl + H`        |     `⌘ + H`     |
 | **Screenshot Seletivo**   |   `Ctrl + Shift + H`    |   `⌘ + ⇧ + H`   |
 
@@ -82,7 +101,7 @@ O app tem como ser controlado por atalhos de teclado.
 - **Node.js** v20+
 - **Rust/Cargo** (para o módulo nativo)
 - **Ollama** rodando localmente (opcional, para modelos locais)
-- **Google Cloud SDK** (credenciais para Speech-to-Text)
+- **Transcrição**: chave gratuita do Deepgram ou Whisper local (veja abaixo)
 
 ### Instalação rápida
 
@@ -111,11 +130,15 @@ cargo build --release
 
 ### Configuração de Credenciais
 
-O app usa o padrão do Google Cloud para voz.
+Escolha o motor de transcrição em **Settings > Audio > Transcription**:
 
-1. Pegue o JSON de Service Account no Google Cloud Console.
-2. Salve na pasta `/backend` com o nome seguindo o mesmo padrão `gen-lang-client-*.json`.
-3. O `server.js` identifica o arquivo automaticamente na próxima inicialização.
+| Motor | Custo | Como configurar |
+| :-- | :-- | :-- |
+| **Deepgram** (padrão) | Crédito grátis para contas novas | Crie uma chave em [console.deepgram.com](https://console.deepgram.com/signup) e cole no Nyx |
+| **Whisper local** (Windows) | Grátis, sem limite | Clique em **Download Whisper** (200 MB). O áudio não sai do computador |
+| **Google Cloud** | 60 minutos por mês | Envie o JSON da Service Account |
+
+Em desenvolvimento, o JSON do Google também pode ficar na pasta `/backend`, com o nome `gen-lang-client-*.json`.
 
 ---
 
@@ -125,6 +148,13 @@ Para subir o ambiente completo (Vite + Electron + Backend Server):
 
 ```bash
 npm run app:dev
+
+```
+
+Para rodar os testes (Node 22.18+):
+
+```bash
+npm test
 
 ```
 

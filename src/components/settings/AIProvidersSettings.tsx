@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Check, AlertCircle, CheckCircle, RefreshCw, Plus } from "lucide-react";
-import { useToast } from "../../hooks/useToast";
+import { useToast } from "@/contexts/ToastContext";
 
 interface ModelOption {
   id: string;
@@ -94,11 +94,14 @@ export const AIProvidersSettings: React.FC = () => {
 
   const [apiKey, setApiKey] = useState("");
   const [groqApiKey, setGroqApiKey] = useState("");
+  const [claudeApiKey, setClaudeApiKey] = useState("");
 
   const [savedStatus, setSavedStatus] = useState<Record<string, boolean>>({});
   const [savingStatus, setSavingStatus] = useState<Record<string, boolean>>({});
   const [hasStoredKey, setHasStoredKey] = useState<Record<string, boolean>>({});
   const [hasEnvGroqKey, setHasEnvGroqKey] = useState(false);
+
+  const [hasClaudeCode, setHasClaudeCode] = useState(false);
 
   const [defaultModel, setDefaultModel] = useState<string>("gemini");
 
@@ -117,29 +120,32 @@ export const AIProvidersSettings: React.FC = () => {
           setHasStoredKey({
             gemini: creds.hasGeminiKey,
             groq: creds.hasGroqKey,
+            claude: creds.hasClaudeKey,
           });
           if (creds.selectedModel) {
             setDefaultModel(creds.selectedModel);
           }
         }
 
-        // @ts-ignore
-        const hasEnvKey = await window.electronAPI?.invoke("has-env-groq-key");
-        setHasEnvGroqKey(!!hasEnvKey);
+        setHasEnvGroqKey(!!creds?.hasEnvGroqKey);
+        setHasClaudeCode(!!creds?.hasClaudeCode);
       } catch (e) {
         console.error("Failed to load settings:", e);
       }
     };
     loadCredentials();
+    window.electronAPI.getOllamaModels().then((models) => {
+      if (models.length > 0) {
+        setOllamaModels(models);
+        setOllamaStatus("detected");
+      }
+    });
   }, []);
 
   const checkOllama = async (isInitial = true) => {
     if (isInitial) setOllamaStatus("checking");
     try {
-      // @ts-ignore
-      const models = await window.electronAPI?.invoke(
-        "get-available-ollama-models",
-      );
+      const models = await window.electronAPI.getOllamaModels();
       if (models && models.length > 0) {
         setOllamaModels(models);
         setOllamaStatus("detected");
@@ -163,8 +169,7 @@ export const AIProvidersSettings: React.FC = () => {
   const handleFixOllama = async () => {
     setOllamaStatus("fixing");
     try {
-      // @ts-ignore
-      const result = await window.electronAPI?.invoke("force-restart-ollama");
+      const result = await window.electronAPI.startOllama();
       if (result && result.success) {
         setOllamaRestarted(true);
         setTimeout(() => checkOllama(false), 2000);
@@ -190,6 +195,8 @@ export const AIProvidersSettings: React.FC = () => {
         result = await window.electronAPI.setGeminiApiKey(key);
       if (provider === "groq")
         result = await window.electronAPI.setGroqApiKey(key);
+      if (provider === "claude")
+        result = await window.electronAPI.setClaudeApiKey(key);
 
       if (result && result.success) {
         setSavedStatus((prev) => ({ ...prev, [provider]: true }));
@@ -204,6 +211,8 @@ export const AIProvidersSettings: React.FC = () => {
           () => setSavedStatus((prev) => ({ ...prev, [provider]: false })),
           2000,
         );
+      } else {
+        throw new Error(result?.error);
       }
     } catch (e) {
       console.error(`Failed to save ${provider} key:`, e);
@@ -224,7 +233,7 @@ export const AIProvidersSettings: React.FC = () => {
           Default Model for Chat
         </h3>
         <p className="text-xs text-text-secondary mb-2">
-          Primary model for new chats. Other configured models act as fallbacks.
+          Cloud models fall back to each other when a key is missing. A local model never sends anything to the cloud.
         </p>
 
         <div className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle flex items-center justify-between">
@@ -233,7 +242,7 @@ export const AIProvidersSettings: React.FC = () => {
               Active Model
             </label>
             <p className="text-[10px] text-text-secondary">
-              Applies to new chats instantly.
+              Used for answers, notes and titles.
             </p>
           </div>
           <ModelSelect
@@ -241,12 +250,21 @@ export const AIProvidersSettings: React.FC = () => {
             options={[
               ...(hasStoredKey.gemini
                 ? [
-                    { id: "gemini", name: "Gemini 3 Flash" },
-                    { id: "gemini-pro", name: "Gemini 3 Pro" },
+                    { id: "gemini", name: "Gemini Flash" },
+                    { id: "gemini-pro", name: "Gemini Pro" },
                   ]
                 : []),
               ...(hasStoredKey.groq || hasEnvGroqKey
-                ? [{ id: "llama", name: "Groq Llama 3.3" }]
+                ? [{ id: "llama", name: "Groq GPT-OSS 120B" }]
+                : []),
+              ...(hasClaudeCode
+                ? [{ id: "claude-plan", name: "Claude (my plan)" }]
+                : []),
+              ...(hasStoredKey.claude
+                ? [
+                    { id: "claude", name: "Claude Haiku (fast)" },
+                    { id: "claude-opus", name: "Claude Opus" },
+                  ]
                 : []),
               ...ollamaModels.map((m) => ({
                 id: `ollama-${m}`,
@@ -255,8 +273,7 @@ export const AIProvidersSettings: React.FC = () => {
             ]}
             onChange={(val) => {
               setDefaultModel(val);
-              // @ts-ignore
-              window.electronAPI?.invoke("set-model", val).catch(console.error);
+              void window.electronAPI.setModel(val);
             }}
           />
         </div>
@@ -267,42 +284,54 @@ export const AIProvidersSettings: React.FC = () => {
           Cloud Providers
         </h3>
         <p className="text-xs text-text-secondary mb-2">
-          Add API keys to unlock cloud AI models.
+          Add API keys to unlock cloud AI models. "Claude (my plan)" needs no
+          key: it uses the Claude Code installed and signed in on this PC.
         </p>
 
         <div className="space-y-4">
-          <div className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle">
-            <label className="block text-xs font-medium text-text-primary uppercase tracking-wide mb-1">
-              Gemini API Key
-              {hasStoredKey.gemini && (
-                <span className="ml-2 text-green-500 normal-case">✓ Saved</span>
-              )}
-            </label>
-            <div className="flex gap-3">
-              <input
-                type="password"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder={hasStoredKey.gemini ? "••••••••••••" : "AIzaSy..."}
-                className="flex-1 bg-bg-input border border-border-subtle rounded-lg px-4 py-2.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary transition-colors"
-              />
-              <button
-                onClick={() => handleSaveKey("gemini", apiKey, setApiKey)}
-                disabled={savingStatus.gemini || !apiKey.trim()}
-                className={`px-5 py-2.5 rounded-lg text-xs font-medium transition-colors ${
-                  savedStatus.gemini
-                    ? "bg-green-500/20 text-green-400"
-                    : "bg-bg-input hover:bg-bg-secondary border border-border-subtle text-text-primary disabled:opacity-50"
-                }`}
-              >
-                {savingStatus.gemini
-                  ? "Saving..."
-                  : savedStatus.gemini
-                    ? "Saved!"
-                    : "Save"}
-              </button>
+          {(
+            [
+              ["gemini", "Gemini", "AIzaSy...", apiKey, setApiKey],
+              ["claude", "Claude", "sk-ant-...", claudeApiKey, setClaudeApiKey],
+            ] as const
+          ).map(([id, name, example, value, setValue]) => (
+            <div
+              key={id}
+              className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle"
+            >
+              <label className="block text-xs font-medium text-text-primary uppercase tracking-wide mb-1">
+                {name} API Key
+                {hasStoredKey[id] && (
+                  <span className="ml-2 text-green-500 normal-case">✓ Saved</span>
+                )}
+              </label>
+              <div className="flex gap-3">
+                <input
+                  type="password"
+                  aria-label={`${name} API key`}
+                  value={value}
+                  onChange={(e) => setValue(e.target.value)}
+                  placeholder={hasStoredKey[id] ? "••••••••••••" : example}
+                  className="flex-1 bg-bg-input border border-border-subtle rounded-lg px-4 py-2.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary transition-colors"
+                />
+                <button
+                  onClick={() => handleSaveKey(id, value, setValue)}
+                  disabled={savingStatus[id] || !value.trim()}
+                  className={`px-5 py-2.5 rounded-lg text-xs font-medium transition-colors ${
+                    savedStatus[id]
+                      ? "bg-green-500/20 text-green-400"
+                      : "bg-bg-input hover:bg-bg-secondary border border-border-subtle text-text-primary disabled:opacity-50"
+                  }`}
+                >
+                  {savingStatus[id]
+                    ? "Saving..."
+                    : savedStatus[id]
+                      ? "Saved!"
+                      : "Save"}
+                </button>
+              </div>
             </div>
-          </div>
+          ))}
 
           <div className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle">
             <label className="block text-xs font-medium text-text-primary uppercase tracking-wide mb-1">

@@ -1,740 +1,503 @@
-import { ipcMain, safeStorage, app, globalShortcut } from "electron";
-import { intelligenceManager } from "./IntelligenceManager";
-import { windowHelper } from "./WindowHelper";
-import { llmHelper } from "./LLMHelper";
-import {
-  buildTranscriptAnalysisPrompt,
-  buildSummaryGenerationPrompt,
-  buildChatAnalyticsPrompt,
-  buildChatTitlePrompt,
-} from "./prompts";
-import { dbRequest } from "./db/DatabaseManager";
-import { chatFileManager, ChatMessage } from "./db/ChatFileManager";
-import { ThemeManager } from "./ThemeManager";
-import { screenshotHelper } from "./ScreenshotHelper";
-import { updateManager } from "./UpdateManager";
-import * as path from "node:path";
+import { ipcMain, app } from "electron";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import { googleCredentialsPath, stopBackend } from "./backend";
+import { chatFileManager, ChatFile, ChatMessage } from "./db/ChatFileManager";
+import { intelligenceManager } from "./IntelligenceManager";
+import { findClaudeCode } from "./claudePlan";
+import { llmHelper, prepareSelectedModel } from "./llm";
+import { LLMMessage, OLLAMA_URL } from "./LLMHelper";
+import { checkDeepgramKey } from "./audio/DeepgramSTT";
+import { deleteMode, getActiveMode, getModes, Mode, saveMode, setActiveMode } from "./modes";
+import { parseThinking } from "./parseThinking";
+import {
+  ACTION_PROMPTS,
+  AskAction,
+  buildAssistantPrompt,
+  buildFollowUpEmailPrompt,
+  buildHistoryPrompt,
+  buildNotesPrompt,
+  buildTitlePrompt,
+} from "./prompts";
+import { screenshotHelper } from "./ScreenshotHelper";
+import {
+  buildHistoryContext,
+  chatToText,
+  formatTranscript,
+  parseJsonObject,
+} from "./sessionText";
+import {
+  getKeybinds,
+  refreshShortcuts,
+  resetKeybinds,
+  setKeybind,
+  suspendShortcuts,
+} from "./shortcuts";
+import { getSecret, readSettings, setSecret, SecretKey, updateSettings } from "./store";
+import { getSTTStatus } from "./stt";
+import { ThemeManager } from "./ThemeManager";
+import { updateManager } from "./UpdateManager";
+import { installWhisper, removeWhisper } from "./whisper";
+import { broadcast, windowHelper } from "./WindowHelper";
 
-const credentialsPath = path.join(app.getPath("userData"), "credentials.json");
+// Live answers only need the recent conversation; a recap needs all of it.
+const LIVE_TRANSCRIPT_CHARS = 16_000;
+const FULL_TRANSCRIPT_CHARS = 100_000;
+// Older versions saved this error as if it were the notes.
+const OLD_NOTES_ERROR = "No Groq API key available";
 
-function loadCredentials(): Record<string, string> {
-  try {
-    if (fs.existsSync(credentialsPath)) {
-      const data = fs.readFileSync(credentialsPath, "utf-8");
-      return JSON.parse(data);
-    }
-  } catch (e) {
-    console.error("Failed to load credentials:", e);
-  }
-  return {};
+export interface AskRequest {
+  id: string;
+  /** What shows in the chat. */
+  content: string;
+  action?: AskAction;
+  imagePath?: string;
+  imageOptional?: boolean;
+  smart?: boolean;
+  history: LLMMessage[];
 }
 
-function saveCredentials(creds: Record<string, string>) {
-  try {
-    fs.writeFileSync(credentialsPath, JSON.stringify(creds, null, 2));
-  } catch (e) {
-    console.error("Failed to save credentials:", e);
+/** Handles a call whose failure the UI has to show. */
+function handleSafely(channel: string, fn: (...args: any[]) => any) {
+  ipcMain.handle(channel, async (_event, ...args) => {
+    try {
+      return { success: true, ...(await fn(...args)) };
+    } catch (e: any) {
+      console.error(`${channel} failed:`, e.message);
+      return { success: false, error: e.message };
+    }
+  });
+}
+
+const askOnce = async (system: string, content: string) => {
+  const result = await llmHelper.ask({
+    system,
+    messages: [{ role: "user", content }],
+  });
+  return { ...result, content: parseThinking(result.content).content };
+};
+
+const outputLanguage = () => readSettings().outputLanguage;
+
+function hasNotes(chat: ChatFile): boolean {
+  return (
+    !!chat.summary?.overview && !chat.summary.overview.startsWith(OLD_NOTES_ERROR)
+  );
+}
+
+function requireChat(chatId: string): ChatFile {
+  const chat = chatFileManager.getChatById(chatId);
+  if (!chat) throw new Error("Session not found");
+  return chat;
+}
+
+const notesInProgress = new Map<string, ReturnType<typeof writeNotes>>();
+
+/** Opening a session that just ended joins the notes already being written. */
+function generateNotes(chatId: string, force = false) {
+  let job = notesInProgress.get(chatId);
+  if (!job) {
+    job = writeNotes(chatId, force).finally(() => notesInProgress.delete(chatId));
+    notesInProgress.set(chatId, job);
   }
+  return job;
+}
+
+async function writeNotes(chatId: string, force: boolean) {
+  const chat = requireChat(chatId);
+  if (hasNotes(chat) && !force) return { summary: chat.summary };
+
+  delete chat.summary;
+  const { content } = await askOnce(
+    "You write precise meeting notes.",
+    buildNotesPrompt(chatToText(chat, FULL_TRANSCRIPT_CHARS), outputLanguage()),
+  );
+  const parsed = parseJsonObject(content);
+  if (!parsed?.overview) {
+    throw new Error("The model did not return valid notes. Try again.");
+  }
+  const strings = (value: unknown) =>
+    Array.isArray(value) ? value.filter((v) => typeof v === "string") : [];
+  const summary = {
+    overview: String(parsed.overview),
+    keyPoints: strings(parsed.keyPoints),
+    actionItems: strings(parsed.actionItems),
+    generatedAt: Date.now(),
+  };
+  chatFileManager.updateSummary(chatId, summary);
+  return { summary };
+}
+
+async function generateTitle(chatId: string) {
+  const chat = requireChat(chatId);
+  if (chat.titleGenerated) return { title: chat.title };
+  const { content } = await askOnce(
+    "You name sessions.",
+    buildTitlePrompt(chatToText(chat, 6_000)),
+  );
+  const title = content.split("\n")[0].replace(/^["'#*\s]+|["'*.\s]+$/g, "").slice(0, 80);
+  if (!title) throw new Error("The model did not return a title");
+  chatFileManager.updateTitle(chatId, title);
+  return { title };
+}
+
+let currentAsk: AbortController | null = null;
+
+async function ask(sender: Electron.WebContents, request: AskRequest) {
+  currentAsk?.abort();
+  const controller = new AbortController();
+  currentAsk = controller;
+
+  const userMessage: ChatMessage = {
+    role: "user",
+    content: request.content,
+    timestamp: Date.now(),
+    images: request.imagePath ? [request.imagePath] : undefined,
+  };
+  let chatId = intelligenceManager.getState().chatId;
+  if (!chatId || !chatFileManager.appendMessage(chatId, userMessage)) {
+    chatId = chatFileManager.createChat(userMessage);
+    intelligenceManager.attachChat(chatId);
+    broadcast("assist_update", { type: "chat_created", chatId });
+  }
+
+  const instruction = request.action && ACTION_PROMPTS[request.action];
+  const prompt =
+    request.action === "answer" || request.action === "reply"
+      ? `${instruction}\n\n"${request.content}"`
+      : (instruction ?? request.content);
+
+  let raw = "";
+  const save = (modelUsed: string) => {
+    const { content, thinking } = parseThinking(raw);
+    if (!content) return;
+    chatFileManager.appendMessage(chatId!, {
+      role: "assistant",
+      content,
+      thinking,
+      modelUsed,
+      timestamp: Date.now(),
+    });
+  };
+  try {
+    const { modelUsed } = await llmHelper.ask({
+      system: buildAssistantPrompt({
+        mode: getActiveMode(),
+        transcript: formatTranscript(
+          intelligenceManager.getContext(),
+          request.action === "recap" ? FULL_TRANSCRIPT_CHARS : LIVE_TRANSCRIPT_CHARS,
+        ),
+        outputLanguage: outputLanguage(),
+      }),
+      messages: [
+        // A reply follows what was really said (the transcript), not what Nyx suggested before.
+        ...(request.action === "reply" ? [] : request.history),
+        { role: "user", content: prompt },
+      ],
+      image: request.imagePath
+        ? screenshotHelper.read(request.imagePath)
+        : undefined,
+      imageOptional: request.imageOptional,
+      smart: request.smart,
+      signal: controller.signal,
+      onChunk: (chunk) => {
+        raw += chunk;
+        if (!sender.isDestroyed()) {
+          sender.send("ai-stream:token", { id: request.id, chunk });
+        }
+      },
+    });
+    save(modelUsed);
+    return { chatId, modelUsed };
+  } catch (e) {
+    // Keep what was already on screen when the connection drops midway.
+    save("");
+    throw e;
+  } finally {
+    if (currentAsk === controller) currentAsk = null;
+  }
+}
+
+function notifyKeyChange() {
+  broadcast("credentials-changed");
 }
 
 export function registerHandlers() {
   const themeManager = ThemeManager.getInstance();
 
-  ipcMain.on("quit-app", () => {
-    app.quit();
-  });
+  ipcMain.on("quit-app", () => app.quit());
 
-  ipcMain.handle("start-meeting", async (event, args) => {
-    console.log("start-meeting handler called");
+  // ─── Session ───────────────────────────────────────────────────────────────
+
+  handleSafely("start-meeting", (resume?: boolean) => {
+    windowHelper.showOverlay();
+    intelligenceManager.start(resume);
+  });
+  handleSafely("stop-meeting", () => intelligenceManager.stop());
+  ipcMain.handle("get-session-state", () => intelligenceManager.getState());
+  handleSafely("clear-context", () => {
+    currentAsk?.abort();
+    intelligenceManager.clearContext();
+  });
+  intelligenceManager.onSessionEnd = async (chatId) => {
     try {
-      console.log("Calling intelligenceManager.start()...");
-      await intelligenceManager.start();
-      console.log("intelligenceManager.start() completed");
-      return { success: true };
-    } catch (error: any) {
-      console.error("start-meeting error:", error);
-      return { success: false, error: error.message };
-    }
-  });
-
-  ipcMain.handle("stop-meeting", async () => {
-    intelligenceManager.stop();
-    const transcript = intelligenceManager.getTranscript();
-    return { success: true, transcript };
-  });
-
-  ipcMain.handle("get-transcript", async () => {
-    return intelligenceManager.getTranscript();
-  });
-
-  ipcMain.handle("clear-transcript", async () => {
-    intelligenceManager.clearTranscript();
-    return { success: true };
-  });
-
-  ipcMain.handle("get-language", async () => {
-    return intelligenceManager.getLanguage();
-  });
-
-  ipcMain.handle("set-language", async (event, lang: "en-US" | "pt-BR") => {
-    intelligenceManager.setLanguage(lang);
-    return { success: true };
-  });
-
-  ipcMain.handle("get-stt-provider", async () => {
-    return intelligenceManager.getSTTProvider();
-  });
-
-  ipcMain.handle(
-    "set-stt-provider",
-    async (event, provider: "web" | "google") => {
-      intelligenceManager.setSTTProvider(provider);
-      return { success: true };
-    },
-  );
-
-  ipcMain.handle(
-    "save-google-credentials",
-    async (event, jsonContent: string) => {
-      try {
-        JSON.parse(jsonContent);
-        const credPath = path.join(
-          app.getPath("userData"),
-          "google-cloud-credentials.json",
-        );
-        fs.writeFileSync(credPath, jsonContent, "utf-8");
-        console.log("[IPC] Google Cloud credentials saved to:", credPath);
-        return { success: true };
-      } catch (e: any) {
-        console.error("[IPC] Failed to save Google credentials:", e);
-        return { success: false, error: e.message };
-      }
-    },
-  );
-
-  ipcMain.handle("has-google-credentials", async () => {
-    const credPath = path.join(
-      app.getPath("userData"),
-      "google-cloud-credentials.json",
-    );
-    return fs.existsSync(credPath);
-  });
-
-  ipcMain.handle("remove-google-credentials", async () => {
-    const credPath = path.join(
-      app.getPath("userData"),
-      "google-cloud-credentials.json",
-    );
-    try {
-      if (fs.existsSync(credPath)) {
-        fs.unlinkSync(credPath);
-      }
-      return { success: true };
+      await generateTitle(chatId);
+      await generateNotes(chatId);
     } catch (e: any) {
+      // Opening the session tries again and shows the error there.
+      console.error("Automatic notes failed:", e.message);
+    }
+    broadcast("assist_update", { type: "chat_updated", chatId });
+  };
+
+  ipcMain.handle("get-language", () => intelligenceManager.getLanguage());
+  handleSafely("set-language", (lang: string) => intelligenceManager.setLanguage(lang));
+  ipcMain.handle("get-output-language", () => outputLanguage() ?? "");
+  handleSafely("set-output-language", (language: string) =>
+    updateSettings({ outputLanguage: language || undefined }),
+  );
+  ipcMain.handle("get-stt-provider", () => intelligenceManager.getSTTProvider());
+  handleSafely("set-stt-provider", (provider) =>
+    intelligenceManager.setSTTProvider(provider),
+  );
+
+  const statusChanged = () => broadcast("stt-status-changed", getSTTStatus());
+  const statusHandler = (channel: string, fn: (arg: any) => any) =>
+    handleSafely(channel, async (arg) => {
+      try {
+        await fn(arg);
+      } finally {
+        statusChanged();
+      }
+    });
+  ipcMain.handle("get-stt-status", () => getSTTStatus());
+  statusHandler("set-stt-engine", (sttEngine) => updateSettings({ sttEngine }));
+  statusHandler("set-deepgram-api-key", async (value: string) => {
+    const key = value.trim();
+    if (key) await checkDeepgramKey(key);
+    setSecret("deepgramApiKey", key);
+  });
+  statusHandler("install-whisper", () => installWhisper(statusChanged));
+  statusHandler("remove-whisper", () => {
+    if (intelligenceManager.isListening) throw new Error("End the session first.");
+    return removeWhisper();
+  });
+
+  statusHandler("save-google-credentials", (json: string) => {
+    const key = JSON.parse(json);
+    if (!key.client_email || !key.private_key) {
+      throw new Error("This is not a service account key file");
+    }
+    fs.writeFileSync(googleCredentialsPath, json, "utf-8");
+    stopBackend();
+  });
+  statusHandler("remove-google-credentials", () => {
+    fs.rmSync(googleCredentialsPath, { force: true });
+    stopBackend();
+  });
+
+  // ─── AI ────────────────────────────────────────────────────────────────────
+
+  ipcMain.handle("ask-ai", async (event, request: AskRequest) => {
+    try {
+      return { success: true, ...(await ask(event.sender, request)) };
+    } catch (e: any) {
+      console.error("ask-ai failed:", e.message);
       return { success: false, error: e.message };
     }
   });
+  ipcMain.handle("abort-ai", () => currentAsk?.abort());
 
-  ipcMain.handle("toggle-overlay", async () => {
-    windowHelper.toggleOverlay();
-    return { success: true };
-  });
-
-  ipcMain.handle("show-overlay", async () => {
-    windowHelper.showOverlay();
-    return { success: true };
-  });
-
-  ipcMain.handle("hide-overlay", async () => {
-    windowHelper.hideOverlay();
-    return { success: true };
-  });
-
-  ipcMain.handle("is-overlay-visible", async () => {
-    return windowHelper.isOverlayVisible();
-  });
-
-  ipcMain.handle("show-launcher", async () => {
-    if (
-      windowHelper.launcherWindow &&
-      !windowHelper.launcherWindow.isDestroyed()
-    ) {
-      windowHelper.launcherWindow.show();
-      windowHelper.launcherWindow.focus();
-    } else {
-      windowHelper.createLauncher();
-    }
-    return { success: true };
-  });
-
-  ipcMain.handle(
-    "update-content-dimensions",
-    async (event, { width, height }) => {
-      windowHelper.setOverlayDimensions(width, height);
-      return { success: true };
-    },
-  );
-
-  ipcMain.handle(
-    "ask-ai",
-    async (
-      event,
-      prompt: string,
-      chatHistory: { role: "user" | "assistant"; content: string }[],
-    ) => {
-      console.log("ask-ai called (continuous version)");
-      const result = await llmHelper.generate(prompt, chatHistory || []);
-      return result;
-    },
-  );
-
-  ipcMain.handle(
-    "ask-ai-stream",
-    async (
-      event,
-      prompt: string,
-      chatHistory: { role: "user" | "assistant"; content: string }[],
-    ) => {
-      console.log("ask-ai-stream called");
-      try {
-        await llmHelper.generateStream(prompt, chatHistory || [], (chunk) => {
-          event.sender.send("ai-stream:token", chunk);
-        });
-        event.sender.send("ai-stream:done");
-        return { success: true };
-      } catch (e: any) {
-        console.error("Stream error in handler:", e);
-        event.sender.send("ai-stream:error", e.message || String(e));
-        return { success: false, error: e.message };
-      }
-    },
-  );
-
-  ipcMain.handle("ask-ai-with-context", async (event, transcript: string[]) => {
-    const prompt = buildTranscriptAnalysisPrompt(transcript);
-
-    const response = await llmHelper.generate(prompt, transcript);
-    return response;
-  });
-
-  ipcMain.handle(
-    "generate-summary",
-    async (
-      _event,
-      chatId: string,
-      title: string,
-      messages: Array<{ role: string; content: string }>,
-    ) => {
-      try {
-        const existingChat = chatFileManager.getChatById(chatId);
-        if (existingChat?.summary) {
-          return {
-            success: true,
-            summary: existingChat.summary,
-            cached: true,
-          };
-        }
-
-        const prompt = buildSummaryGenerationPrompt(title, messages);
-        const result = await llmHelper.generateSummaryWithGroq(prompt, []);
-
-        try {
-          const parsed = JSON.parse(result.content);
-          const summary = {
-            overview: parsed.overview || "",
-            actionItems: parsed.actionItems || [],
-            keyPoints: parsed.keyPoints || [],
-            generatedAt: Date.now(),
-          };
-
-          chatFileManager.updateSummary(chatId, summary);
-
-          return {
-            success: true,
-            summary,
-            modelUsed: result.modelUsed,
-          };
-        } catch {
-          const summary = {
-            overview: result.content,
-            actionItems: [],
-            keyPoints: [],
-            generatedAt: Date.now(),
-          };
-
-          chatFileManager.updateSummary(chatId, summary);
-
-          return {
-            success: true,
-            summary,
-            modelUsed: result.modelUsed,
-          };
-        }
-      } catch (error: any) {
-        console.error("Failed to generate summary:", error);
-        return { success: false, error: error.message };
-      }
-    },
-  );
-
-  ipcMain.handle("generate-chat-title", async (_event, chatId: string) => {
-    try {
-      const chat = chatFileManager.getChatById(chatId);
-      if (!chat) {
-        return { success: false, error: "Chat not found" };
-      }
-
-      if (chat.titleGenerated) {
-        return { success: true, title: chat.title, cached: true };
-      }
-
-      const prompt = buildChatTitlePrompt(
-        chat.messages.map((m) => ({ role: m.role, content: m.content })),
-      );
-      const result = await llmHelper.generateTitleWithGroq(prompt);
-
-      let title = result.content.trim();
-      title = title.replace(/^["']|["']$/g, "");
-
-      if (!title) {
-        const firstMsg = chat.messages.find((m) => m.role === "user");
-        title = firstMsg
-          ? firstMsg.content.length > 50
-            ? firstMsg.content.substring(0, 50) + "..."
-            : firstMsg.content
-          : "New Chat";
-      }
-
-      chatFileManager.updateTitle(chatId, title);
-
-      return { success: true, title };
-    } catch (error: any) {
-      console.error("Failed to generate chat title:", error);
-
-      try {
-        const chat = chatFileManager.getChatById(chatId);
-        if (chat) {
-          const firstMsg = chat.messages.find((m) => m.role === "user");
-          const fallbackTitle = firstMsg
-            ? firstMsg.content.length > 50
-              ? firstMsg.content.substring(0, 50) + "..."
-              : firstMsg.content
-            : "New Chat";
-          chatFileManager.updateTitle(chatId, fallbackTitle);
-          return { success: true, title: fallbackTitle, fallback: true };
-        }
-      } catch {}
-
-      return { success: false, error: error.message };
-    }
-  });
-
-  ipcMain.handle(
-    "save-chat",
-    async (event, { title, transcript, aiResponse }) => {
-      const id = dbRequest.createChat(title, transcript, aiResponse);
-      return { success: true, id };
-    },
-  );
-
-  ipcMain.handle("get-all-chats", async () => {
-    const chats = dbRequest.getAllChats();
-    return chats;
-  });
-
-  ipcMain.handle("get-chat", async (event, id: number) => {
-    const chat = dbRequest.getChatById(id);
-    return chat;
-  });
-
-  ipcMain.handle("delete-chat", async (event, id: number) => {
-    const success = dbRequest.deleteChat(id);
-    return { success };
-  });
-
-  ipcMain.handle(
-    "ask-ai-about-chat",
-    async (
-      _event,
-      question: string,
-      contextString: string,
-      history: Array<{ role: "user" | "assistant"; content: string }>,
-    ) => {
-      try {
-        const systemPrompt = buildChatAnalyticsPrompt(contextString);
-
-        const augmentedHistory = [
-          {
-            role: "assistant" as const,
-            content:
-              "I understand the context. I'll answer questions about this chat based on the information provided.",
-          },
-          ...history,
-        ];
-
-        const result = await llmHelper.generateWithCustomSystemPrompt(
-          question,
-          augmentedHistory,
-          systemPrompt,
-        );
-        return result;
-      } catch (error: any) {
-        console.error("ask-ai-about-chat error:", error);
-        return { content: "", modelUsed: "error", error: error.message };
-      }
-    },
-  );
-
-  ipcMain.handle("create-chat-file", async (event, message: ChatMessage) => {
-    const id = chatFileManager.createChat(message);
-    return { success: !!id, id };
-  });
-
-  ipcMain.handle(
-    "append-chat-message",
-    async (event, chatId: string, message: ChatMessage) => {
-      const success = chatFileManager.appendMessage(chatId, message);
-      return { success };
-    },
-  );
-
-  ipcMain.handle("get-all-chat-files", async () => {
-    const chats = chatFileManager.getAllChats();
-    return chats;
-  });
-
-  ipcMain.handle("get-chat-file", async (event, id: string) => {
-    const chat = chatFileManager.getChatById(id);
-    return chat;
-  });
-
-  ipcMain.handle("delete-chat-file", async (event, id: string) => {
-    const success = chatFileManager.deleteChat(id);
-    if (success) {
-      windowHelper.sendToOverlay("assist_update", {
-        type: "chat_deleted",
-        chatId: id,
+  handleSafely(
+    "ask-history",
+    async (question: string, history: LLMMessage[], chatId?: string) => {
+      const context = chatId
+        ? chatToText(requireChat(chatId), LIVE_TRANSCRIPT_CHARS * 2)
+        : buildHistoryContext(chatFileManager.getAllChats(), question);
+      const result = await llmHelper.ask({
+        system: buildHistoryPrompt(context, outputLanguage()),
+        messages: [...history, { role: "user", content: question }],
       });
-    }
-    return { success };
-  });
-
-  ipcMain.handle("load-chat-in-overlay", async (event, chatId: string) => {
-    const chat = chatFileManager.getChatById(chatId);
-    if (chat) {
-      windowHelper.showOverlay();
-      windowHelper.sendToOverlay("assist_update", {
-        type: "load_chat",
-        chat,
-      });
-    }
-    return { success: !!chat };
-  });
-
-  ipcMain.handle(
-    "set-titlebar-overlay",
-    async (event, options: { color?: string; symbolColor?: string }) => {
-      windowHelper.setTitleBarOverlay(options);
-      return { success: true };
+      return {
+        content: parseThinking(result.content).content,
+        modelUsed: result.modelUsed,
+      };
     },
   );
 
-  ipcMain.handle("set-undetectable", async (event, state: boolean) => {
-    windowHelper.setUndetectable(state);
-    return { success: true };
+  handleSafely("generate-summary", generateNotes);
+  handleSafely("generate-chat-title", generateTitle);
+  handleSafely("generate-follow-up-email", async (chatId: string) => {
+    const { content } = await askOnce(
+      "You write short, natural business emails.",
+      buildFollowUpEmailPrompt(
+        chatToText(requireChat(chatId), FULL_TRANSCRIPT_CHARS),
+        outputLanguage(),
+      ),
+    );
+    const { summary } = requireChat(chatId);
+    if (summary) {
+      chatFileManager.updateSummary(chatId, { ...summary, followUpEmail: content });
+    }
+    return { email: content };
   });
 
-  ipcMain.handle("get-undetectable", async () => {
-    return windowHelper.getUndetectable();
-  });
+  // ─── Modes ─────────────────────────────────────────────────────────────────
 
-  ipcMain.handle("theme:get", () => {
-    return {
-      mode: themeManager.getMode(),
-      resolved: themeManager.getResolvedTheme(),
-    };
-  });
+  ipcMain.handle("get-modes", () => getModes());
+  const modeHandler = (channel: string, fn: (arg: any) => void) =>
+    handleSafely(channel, (arg) => {
+      fn(arg);
+      broadcast("modes-changed", getModes());
+    });
+  modeHandler("save-mode", (mode: Mode) =>
+    saveMode({ ...mode, id: mode.id || randomUUID() }),
+  );
+  modeHandler("delete-mode", deleteMode);
+  modeHandler("set-active-mode", setActiveMode);
 
+  // ─── Windows ───────────────────────────────────────────────────────────────
+
+  handleSafely("toggle-overlay", () => windowHelper.toggleOverlay());
+  handleSafely("show-overlay", () => windowHelper.showOverlay());
+  handleSafely("hide-overlay", () => windowHelper.hideOverlay());
+  ipcMain.handle("overlay-ready", () => windowHelper.markOverlayReady());
+  ipcMain.handle("is-overlay-visible", () => windowHelper.isOverlayVisible());
+  handleSafely("show-launcher", () => {
+    windowHelper.showLauncher();
+  });
+  handleSafely("open-in-launcher", (target: { settingsTab?: string; chatId?: string }) =>
+    windowHelper.sendToLauncher("open-in-launcher", target),
+  );
+  handleSafely("update-content-dimensions", ({ width, height }) =>
+    windowHelper.setOverlayDimensions(width, height),
+  );
+  handleSafely("set-titlebar-overlay", (options) =>
+    windowHelper.setTitleBarOverlay(options),
+  );
+  handleSafely("set-undetectable", (state: boolean) =>
+    windowHelper.setUndetectable(state),
+  );
+  ipcMain.handle("get-undetectable", () => windowHelper.getUndetectable());
+
+  const theme = () => ({
+    mode: themeManager.getMode(),
+    resolved: themeManager.getResolvedTheme(),
+  });
+  ipcMain.handle("theme:get", theme);
   ipcMain.handle("theme:set", (_event, mode: "system" | "light" | "dark") => {
     themeManager.setMode(mode);
-    return {
-      mode: themeManager.getMode(),
-      resolved: themeManager.getResolvedTheme(),
-    };
+    return theme();
   });
 
-  ipcMain.handle("take-screenshot", async () => {
-    try {
-      const result = await screenshotHelper.takeScreenshot();
-      return { success: true, ...result };
-    } catch (error: any) {
-      console.error("take-screenshot error:", error);
-      return { success: false, error: error.message };
-    }
-  });
+  // ─── Saved chats ───────────────────────────────────────────────────────────
 
-  ipcMain.handle("take-selective-screenshot", async () => {
-    try {
-      const result = await screenshotHelper.takeSelectiveScreenshot();
-      return { success: true, ...result };
-    } catch (error: any) {
-      console.error("take-selective-screenshot error:", error);
-      return { success: false, error: error.message };
-    }
-  });
-
-  ipcMain.handle("save-image-to-disk", async (_event, base64Data: string) => {
-    try {
-      const result = await screenshotHelper.saveBase64Image(base64Data);
-      return { success: true, ...result };
-    } catch (error: any) {
-      console.error("save-image-to-disk error:", error);
-      return { success: false, error: error.message };
-    }
-  });
-
-  ipcMain.handle("delete-screenshot", async (_event, filePath: string) => {
-    try {
-      await screenshotHelper.deleteScreenshot(filePath);
-      return { success: true };
-    } catch (error: any) {
-      return { success: false, error: error.message };
-    }
-  });
-
-  ipcMain.handle(
-    "analyze-image-stream",
-    async (event, prompt: string, imagePath: string, chatHistory: any[]) => {
-      try {
-        await llmHelper.analyzeImageWithStream(
-          prompt,
-          imagePath,
-          chatHistory,
-          (chunk) => {
-            event.sender.send("ai-stream:token", chunk);
-          },
-        );
-        event.sender.send("ai-stream:done");
-        return { success: true };
-      } catch (e: any) {
-        console.error("Image analysis stream error:", e);
-        event.sender.send("ai-stream:error", e.message || String(e));
-        return { success: false, error: e.message };
+  ipcMain.handle("get-all-chat-files", () => chatFileManager.getAllChats());
+  ipcMain.handle("get-chat-file", (_event, id: string) =>
+    chatFileManager.getChatById(id),
+  );
+  ipcMain.handle("delete-chat-file", (_event, id: string) => {
+    const success = chatFileManager.deleteChat(id);
+    if (success) {
+      if (intelligenceManager.getState().chatId === id) {
+        intelligenceManager.setChat(null);
       }
-    },
+      broadcast("assist_update", { type: "chat_deleted", chatId: id });
+    }
+    return { success };
+  });
+  handleSafely("load-chat-in-overlay", (chatId: string) => {
+    const chat = requireChat(chatId);
+    intelligenceManager.stop();
+    intelligenceManager.setChat(chatId);
+    windowHelper.showOverlay();
+    windowHelper.sendToOverlay("assist_update", { type: "load_chat", chat });
+  });
+
+  // ─── Screenshots ───────────────────────────────────────────────────────────
+
+  handleSafely("take-screenshot", () => screenshotHelper.takeScreenshot());
+  handleSafely("save-image-to-disk", (data: string) =>
+    screenshotHelper.saveBase64Image(data),
+  );
+  handleSafely("delete-screenshot", (filePath: string) =>
+    screenshotHelper.deleteScreenshot(filePath),
   );
 
-  ipcMain.handle("get-auto-launch", async () => {
-    const autoLaunch = app.getLoginItemSettings();
-    return {
-      enabled: autoLaunch.openAtLogin,
-      openAsHidden: autoLaunch.openAsHidden,
-    };
+  // ─── Settings ──────────────────────────────────────────────────────────────
+
+  ipcMain.handle("get-auto-launch", () => {
+    const { openAtLogin, openAsHidden } = app.getLoginItemSettings();
+    return { enabled: openAtLogin, openAsHidden };
+  });
+  handleSafely("set-auto-launch", (enabled: boolean, openAsHidden = false) => {
+    app.setLoginItemSettings({
+      openAtLogin: enabled,
+      openAsHidden,
+      path: process.execPath,
+    });
   });
 
-  ipcMain.handle("abort-ai-stream", async () => {
-    llmHelper.abortStream();
-    return { success: true };
-  });
-
-  ipcMain.handle(
-    "set-auto-launch",
-    async (_event, enabled: boolean, openAsHidden = false) => {
-      try {
-        app.setLoginItemSettings({
-          openAtLogin: enabled,
-          openAsHidden: openAsHidden,
-          path: process.execPath,
-        });
-        return { success: true, enabled };
-      } catch (error: any) {
-        console.error("Failed to set auto-launch:", error);
-        return { success: false, error: error.message };
-      }
-    },
-  );
-
-  ipcMain.handle("set-gemini-api-key", async (_event, key: string) => {
-    try {
-      const creds = loadCredentials();
-      creds.geminiApiKey = key;
-      saveCredentials(creds);
-      windowHelper.sendToOverlay("credentials-changed", {
-        hasGeminiKey: !!key,
-        hasGroqKey: !!creds.groqApiKey,
-        selectedModel: creds.selectedModel || null,
-      });
-      return { success: true };
-    } catch (error: any) {
-      console.error("Failed to save Gemini API key:", error);
-      return { success: false, error: error.message };
-    }
-  });
-
-  ipcMain.handle("set-groq-api-key", async (_event, key: string) => {
-    try {
-      const creds = loadCredentials();
-      creds.groqApiKey = key;
-      saveCredentials(creds);
-      windowHelper.sendToOverlay("credentials-changed", {
-        hasGeminiKey: !!creds.geminiApiKey,
-        hasGroqKey: !!key,
-        selectedModel: creds.selectedModel || null,
-      });
-      return { success: true };
-    } catch (error: any) {
-      console.error("Failed to save Groq API key:", error);
-      return { success: false, error: error.message };
-    }
-  });
-
-  ipcMain.handle("get-stored-credentials", async () => {
-    const creds = loadCredentials();
-    return {
-      hasGeminiKey: !!creds.geminiApiKey,
-      hasGroqKey: !!creds.groqApiKey,
-      googleServiceAccountPath: creds.googleServiceAccountPath || null,
-      selectedModel: creds.selectedModel || null,
-    };
-  });
-
-  ipcMain.handle("has-env-groq-key", async () => {
-    return !!process.env.GROQ_API_KEY;
-  });
-
-  ipcMain.handle("set-model", async (_event, model: string) => {
-    try {
-      llmHelper.setModel(model);
-      const creds = loadCredentials();
-      windowHelper.sendToOverlay("credentials-changed", {
-        hasGeminiKey: !!creds.geminiApiKey,
-        hasGroqKey: !!creds.groqApiKey,
-        selectedModel: model,
-      });
-      return { success: true };
-    } catch (error: any) {
-      console.error("Failed to set model:", error);
-      return { success: false, error: error.message };
-    }
+  const keyHandler = (channel: string, key: SecretKey) =>
+    handleSafely(channel, (value: string) => {
+      setSecret(key, value.trim());
+      notifyKeyChange();
+    });
+  keyHandler("set-gemini-api-key", "geminiApiKey");
+  keyHandler("set-groq-api-key", "groqApiKey");
+  keyHandler("set-claude-api-key", "claudeApiKey");
+  ipcMain.handle("get-stored-credentials", () => ({
+    hasGeminiKey: !!getSecret("geminiApiKey"),
+    hasGroqKey: !!getSecret("groqApiKey"),
+    hasClaudeKey: !!getSecret("claudeApiKey"),
+    hasClaudeCode: !!findClaudeCode(),
+    hasEnvGroqKey: !!process.env.GROQ_API_KEY,
+    selectedModel: readSettings().selectedModel ?? null,
+  }));
+  handleSafely("set-model", (selectedModel: string) => {
+    updateSettings({ selectedModel });
+    prepareSelectedModel();
+    notifyKeyChange();
   });
 
   ipcMain.handle("get-available-ollama-models", async () => {
     try {
-      const response = await fetch("http://localhost:11434/api/tags");
-      if (!response.ok) {
-        return [];
-      }
+      const response = await fetch(`${OLLAMA_URL}/api/tags`);
+      if (!response.ok) return [];
       const data = await response.json();
       return data.models?.map((m: any) => m.name) || [];
-    } catch (error) {
-      console.error("Failed to get Ollama models:", error);
+    } catch {
       return [];
     }
   });
-
-  ipcMain.handle("force-restart-ollama", async () => {
-    try {
-      const { spawn } = await import("child_process");
-      return await new Promise((resolve) => {
-        try {
-          const ollamaProcess = spawn("ollama", ["serve"], {
-            detached: true,
-            stdio: "ignore",
-          });
-
-          ollamaProcess.on("error", (err: Error) => {
-            console.error("Failed to spawn Ollama:", err.message);
-            resolve({ success: false, error: err.message });
-          });
-
-          setTimeout(() => {
-            ollamaProcess.unref();
-            resolve({ success: true });
-          }, 500);
-        } catch (err: any) {
-          console.error("Failed to spawn Ollama:", err.message);
-          resolve({ success: false, error: err.message });
-        }
+  handleSafely("force-restart-ollama", async () => {
+    const { spawn } = await import("child_process");
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn("ollama", ["serve"], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
       });
-    } catch (error: any) {
-      console.error("Failed to restart Ollama:", error);
-      return { success: false, error: error.message };
-    }
+      child.on("error", reject);
+      child.on("spawn", () => {
+        child.unref();
+        resolve();
+      });
+    });
   });
 
-  ipcMain.handle("check-for-updates", async () => {
-    await updateManager.checkForUpdates();
+  ipcMain.handle("get-keybinds", () => getKeybinds());
+  handleSafely("set-keybind", (action: string, accelerator: string) => {
+    const error = setKeybind(action, accelerator);
+    if (error) throw new Error(error);
   });
+  handleSafely("reset-keybinds", resetKeybinds);
+  handleSafely("suspend-shortcuts", suspendShortcuts);
 
-  ipcMain.handle("get-app-version", () => {
-    return updateManager.getAppVersion();
-  });
+  ipcMain.handle("check-for-updates", () => updateManager.checkForUpdates());
+  ipcMain.handle("get-app-version", () => updateManager.getAppVersion());
+  handleSafely("download-update", () => updateManager.downloadAndInstallUpdate());
 
-  ipcMain.handle("open-releases-page", () => {
-    updateManager.openReleasesPage();
-  });
-
-  registerGlobalShortcuts();
-}
-
-export function registerGlobalShortcuts() {
-  globalShortcut.unregisterAll();
-
-  globalShortcut.register("CommandOrControl+B", () => {
-    windowHelper.toggleOverlay();
-  });
-
-  globalShortcut.register("CommandOrControl+Shift+Space", () => {
-    windowHelper.showOverlay();
-    windowHelper.centerOverlay();
-  });
-
-  globalShortcut.register("CommandOrControl+R", () => {
-    windowHelper.sendToOverlay("keybind-action", { action: "reset" });
-  });
-
-  globalShortcut.register("CommandOrControl+Enter", () => {
-    windowHelper.sendToOverlay("keybind-action", { action: "process" });
-  });
-
-  globalShortcut.register("CommandOrControl+Up", () => {
-    windowHelper.moveOverlay("up");
-  });
-
-  globalShortcut.register("CommandOrControl+Down", () => {
-    windowHelper.moveOverlay("down");
-  });
-
-  globalShortcut.register("CommandOrControl+Left", () => {
-    windowHelper.moveOverlay("left");
-  });
-
-  globalShortcut.register("CommandOrControl+Right", () => {
-    windowHelper.moveOverlay("right");
-  });
-
-  globalShortcut.register("CommandOrControl+H", async () => {
-    try {
-      const result = await screenshotHelper.takeScreenshot();
-      if (result.path) {
-        windowHelper.showOverlay();
-        windowHelper.sendToOverlay("screenshot-captured", result);
-      }
-    } catch (e) {
-      console.error("Screenshot shortcut error:", e);
-    }
-  });
-
-  globalShortcut.register("CommandOrControl+Shift+H", async () => {
-    try {
-      const result = await screenshotHelper.takeSelectiveScreenshot();
-      if (result.path) {
-        windowHelper.showOverlay();
-        windowHelper.sendToOverlay("screenshot-captured", result);
-      }
-    } catch (e) {
-      console.error("Selective screenshot shortcut error:", e);
-    }
-  });
+  windowHelper.onOverlayVisibility = refreshShortcuts;
+  refreshShortcuts();
 }

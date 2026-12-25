@@ -1,3 +1,5 @@
+import type { TranscriptLine } from "../../../electron/sessionText";
+
 export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
@@ -9,10 +11,12 @@ export interface ChatMessage {
   images?: string[];
   thinking?: string;
   rawContent?: string;
+  isError?: boolean;
 }
 
 export interface ChatSummary {
   overview: string;
+  followUpEmail?: string;
   actionItems: string[];
   keyPoints: string[];
   generatedAt: number;
@@ -23,6 +27,8 @@ export interface ChatFile {
   title: string;
   createdAt: number;
   messages: ChatMessage[];
+  transcript?: TranscriptLine[];
+  duration?: number;
   summary?: ChatSummary;
   titleGenerated?: boolean;
 }
@@ -76,10 +82,4 @@ export interface ChatDetailsProps {
   onBack: () => void;
   onUpdate?: (chat: ChatFile) => void;
   onOpenOverlay?: (chat: ChatFile, initialQuery?: string) => void;
-}
-
-export interface TopPillProps {
-  expanded: boolean;
-  onToggle: () => void;
-  isListening: boolean;
 }

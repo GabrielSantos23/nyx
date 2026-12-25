@@ -1,43 +1,31 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Check, X, AlertTriangle, Info, RefreshCw } from "lucide-react";
 import { AboutSection } from "../AboutSection";
 import { AIProvidersSettings } from "./AIProvidersSettings";
-import { Toast } from "../ui/Toast";
-import { useToast } from "@/hooks/useToast";
 import {
   Sidebar,
   GeneralSettings,
   AudioSettings,
+  ModesSettings,
   KeybindsSettings,
 } from "./overlay";
 
 interface SettingsOverlayProps {
   isOpen: boolean;
+  initialTab?: string;
   onClose: () => void;
 }
 
 const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
   isOpen,
+  initialTab = "general",
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState("general");
-  const toast = useToast();
 
-  const getToastIcon = () => {
-    switch (toast.config.variant) {
-      case "success":
-        return Check;
-      case "error":
-        return X;
-      case "warning":
-        return AlertTriangle;
-      case "info":
-        return Info;
-      default:
-        return RefreshCw;
-    }
-  };
+  useEffect(() => {
+    if (isOpen) setActiveTab(initialTab);
+  }, [isOpen, initialTab]);
 
   const renderContent = () => {
     switch (activeTab) {
@@ -45,6 +33,8 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
         return <GeneralSettings isOpen={isOpen} onClose={onClose} />;
       case "ai-providers":
         return <AIProvidersSettings />;
+      case "modes":
+        return <ModesSettings />;
       case "audio":
         return <AudioSettings />;
       case "keybinds":
@@ -85,21 +75,6 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
           </motion.div>
         </motion.div>
       )}
-      <Toast
-        isOpen={toast.isOpen}
-        title={toast.config.title}
-        description={toast.config.description}
-        icon={getToastIcon()}
-        iconAnimation={
-          toast.config.variant === "default"
-            ? "animate-[spin_2s_linear_infinite]"
-            : ""
-        }
-        variant={toast.config.variant}
-        duration={toast.config.duration}
-        onClose={toast.hide}
-        position="bottom-right"
-      />
     </AnimatePresence>
   );
 };

@@ -1,10 +1,19 @@
-import { ChatMessage } from "../types";
-
 export const formatTime = (ms: number) => {
   const date = new Date(ms);
   return date
     .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
     .toLowerCase();
+};
+
+/** 754000 to "12:34", with hours only when there are any. */
+export const formatDuration = (ms: number) => {
+  const total = Math.floor(ms / 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  return hours
+    ? `${hours}:${pad(minutes)}:${pad(total % 60)}`
+    : `${minutes}:${pad(total % 60)}`;
 };
 
 export const getModelDisplayName = (modelId: string) => {
@@ -14,58 +23,12 @@ export const getModelDisplayName = (modelId: string) => {
   if (modelId.startsWith("gemini:")) {
     return modelId.includes("pro") ? "Gemini Pro" : "Gemini Flash";
   }
+  if (modelId.startsWith("claude:")) {
+    if (modelId.includes("opus")) return "Claude Opus";
+    return modelId.includes("sonnet") ? "Claude Sonnet" : "Claude Haiku";
+  }
   if (modelId.startsWith("groq:")) {
-    return "Groq Llama";
+    return modelId.includes("qwen") ? "Groq Qwen" : "Groq GPT-OSS";
   }
   return modelId;
-};
-
-export const generateMockTranscript = (messages: ChatMessage[]) => {
-  const result: Array<{
-    speaker: string;
-    text: string;
-    timestamp: number;
-    modelUsed?: string;
-    images?: string[];
-    thinking?: string;
-  }> = [];
-
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i];
-    if (m.role === "user") {
-      const nextMsg = messages[i + 1];
-      if (nextMsg && nextMsg.role === "assistant") {
-        result.push({
-          speaker: "user",
-          text: m.content,
-          timestamp: m.timestamp || Date.now() - (messages.length - i) * 60000,
-          images: m.images,
-        });
-        result.push({
-          speaker: "assistant",
-          text: nextMsg.content,
-          timestamp:
-            nextMsg.timestamp ||
-            Date.now() - (messages.length - (i + 1)) * 60000,
-          modelUsed: nextMsg.modelUsed,
-          thinking: nextMsg.thinking,
-        });
-      }
-    }
-  }
-  return result;
-};
-
-export const generateMockUsage = (messages: ChatMessage[]) => {
-  return messages
-    .filter((m) => m.role === "user")
-    .map((m, i) => ({
-      type: "chat" as const,
-      timestamp: m.timestamp || Date.now() - i * 60000,
-      question: m.content,
-      answer:
-        messages.find(
-          (msg, idx) => idx > messages.indexOf(m) && msg.role === "assistant",
-        )?.content || "",
-    }));
 };

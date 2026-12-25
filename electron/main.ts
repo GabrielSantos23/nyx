@@ -2,7 +2,6 @@ import { app, BrowserWindow, Tray, Menu, nativeImage } from "electron";
 import path from "node:path";
 import dotenv from "dotenv";
 import { existsSync } from "fs";
-import { spawn, ChildProcess } from "child_process";
 
 const envPaths = [
   path.join(__dirname, "..", ".env"),
@@ -14,8 +13,14 @@ dotenv.config({ path: envPath });
 
 import { windowHelper } from "./WindowHelper";
 import { registerHandlers } from "./ipcHandlers";
+import { stopBackend } from "./backend";
+import { keepClaudePlanReady } from "./claudePlan";
+import { prepareSelectedModel } from "./llm";
 import { dbRequest } from "./db/DatabaseManager";
+import { intelligenceManager } from "./IntelligenceManager";
+import { encryptStoredSecrets } from "./store";
 import { ThemeManager } from "./ThemeManager";
+import { stopWhisper } from "./whisper";
 import { screenshotHelper } from "./ScreenshotHelper";
 
 process.env.APP_ROOT = path.join(__dirname, "..");
@@ -28,51 +33,6 @@ process.env.VITE_PUBLIC = VITE_DEV_SERVER_URL
   : RENDERER_DIST;
 
 let tray: Tray | null = null;
-let backendProcess: ChildProcess | null = null;
-
-function startBackendServer() {
-  const backendScript = existsSync(
-    path.join(__dirname, "..", "backend", "server.js"),
-  )
-    ? path.join(__dirname, "..", "backend", "server.js")
-    : path.join(process.resourcesPath || "", "backend", "server.js");
-
-  if (!existsSync(backendScript)) {
-    console.error("[Main] Backend server.js not found at:", backendScript);
-    return;
-  }
-
-  console.log("[Main] Starting backend server:", backendScript);
-
-  const backendDir = path.dirname(backendScript);
-  const backendNodeModules = path.join(backendDir, "node_modules");
-
-  backendProcess = spawn(process.execPath, [backendScript], {
-    stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      NODE_PATH: backendNodeModules,
-      ELECTRON_RUN_AS_NODE: "1",
-    },
-  });
-
-  backendProcess.stdout?.on("data", (data: Buffer) => {
-    process.stdout.write(`[Backend] ${data}`);
-  });
-
-  backendProcess.stderr?.on("data", (data: Buffer) => {
-    process.stderr.write(`[Backend ERR] ${data}`);
-  });
-
-  backendProcess.on("exit", (code, signal) => {
-    console.log(`[Main] Backend exited (code=${code}, signal=${signal})`);
-    backendProcess = null;
-  });
-
-  backendProcess.on("error", (err) => {
-    console.error("[Main] Failed to start backend:", err.message);
-  });
-}
 
 function createTray() {
   const iconPath = path.join(process.env.VITE_PUBLIC || "", "app-icon.png");
@@ -92,17 +52,7 @@ function createTray() {
   const contextMenu = Menu.buildFromTemplate([
     {
       label: "Show Nyx",
-      click: () => {
-        if (
-          windowHelper.launcherWindow &&
-          !windowHelper.launcherWindow.isDestroyed()
-        ) {
-          windowHelper.launcherWindow.show();
-          windowHelper.launcherWindow.focus();
-        } else {
-          windowHelper.createLauncher();
-        }
-      },
+      click: () => windowHelper.showLauncher(),
     },
     {
       label: "Toggle Overlay",
@@ -115,7 +65,7 @@ function createTray() {
       click: async () => {
         if (
           windowHelper.overlayWindow &&
-          windowHelper.overlayWindow.isVisible()
+          windowHelper.isOverlayVisible()
         ) {
           try {
             const result = await screenshotHelper.takeScreenshot();
@@ -140,17 +90,7 @@ function createTray() {
   tray.setToolTip("Nyx");
   tray.setContextMenu(contextMenu);
 
-  tray.on("double-click", () => {
-    if (
-      windowHelper.launcherWindow &&
-      !windowHelper.launcherWindow.isDestroyed()
-    ) {
-      windowHelper.launcherWindow.show();
-      windowHelper.launcherWindow.focus();
-    } else {
-      windowHelper.createLauncher();
-    }
-  });
+  tray.on("double-click", () => windowHelper.showLauncher());
 }
 
 app.on("window-all-closed", () => {});
@@ -161,22 +101,30 @@ app.on("activate", () => {
   }
 });
 
-app.whenReady().then(() => {
-  startBackendServer();
-  dbRequest.init();
-  ThemeManager.getInstance();
-  registerHandlers();
-  windowHelper.createLauncher();
-  createTray();
-});
+// Opening Nyx again shows the running one instead of starting a second copy.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => windowHelper.showLauncher());
+
+  app.whenReady().then(() => {
+    encryptStoredSecrets();
+    prepareSelectedModel();
+    dbRequest.init();
+    ThemeManager.getInstance();
+    registerHandlers();
+    windowHelper.createLauncher();
+    createTray();
+  });
+}
 
 app.on("before-quit", () => {
-  if (tray) {
-    tray.destroy();
-  }
-  if (backendProcess) {
-    console.log("[Main] Killing backend server...");
-    backendProcess.kill();
-    backendProcess = null;
-  }
+  // Notes are written when the session is opened next time.
+  intelligenceManager.onSessionEnd = null;
+  intelligenceManager.stop();
+  tray?.destroy();
+  tray = null;
+  stopBackend();
+  keepClaudePlanReady();
+  stopWhisper();
 });
